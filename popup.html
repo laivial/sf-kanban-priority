@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SF Kanban Priority Colors</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" class="brand-icon" width="24" height="24" />
+      <div>
+        <h1 class="brand-title">SF Kanban Priority</h1>
+        <span class="brand-sub" id="versionLabel">v1.2.0</span>
+      </div>
+    </div>
+    <label class="switch" title="Enable or disable card coloring">
+      <input type="checkbox" id="masterEnabled" />
+      <span class="slider"></span>
+    </label>
+  </header>
+
+  <section class="board-strip" id="boardStrip">
+    <div class="board-header">
+      <span class="board-label" id="boardStatusLabel">Live Board</span>
+      <button type="button" class="dismiss-btn hidden" id="dismissPulsesBtn">Dismiss alerts</button>
+    </div>
+    <div class="chip-row" id="focusChips"></div>
+    <p class="board-hint" id="boardHint">Click any priority chip above to focus &amp; dim other cards.</p>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab active" data-tab="colors" role="tab" aria-selected="true">Colors</button>
+    <button type="button" class="tab" data-tab="alerts" role="tab" aria-selected="false">
+      Alerts <span class="tab-dot" id="alertsTabDot" title="Incoming monitoring active"></span>
+    </button>
+    <button type="button" class="tab" data-tab="more" role="tab" aria-selected="false">More</button>
+  </nav>
+
+  <main class="panels">
+    <!-- COLORS PANEL -->
+    <section class="panel active" id="panel-colors" role="tabpanel">
+      <div class="group">
+        <div class="group-label">Presets</div>
+        <div class="preset-grid" id="presetGrid"></div>
+      </div>
+
+      <div class="group">
+        <div class="group-label">Priority Colors</div>
+        <div class="color-grid" id="colorGrid"></div>
+      </div>
+
+      <div class="group">
+        <div class="range-row">
+          <label for="tintRange">Background Tint</label>
+          <span class="range-val" id="tintVal">22%</span>
+        </div>
+        <input type="range" id="tintRange" min="0" max="50" step="1" />
+
+        <div class="range-row" style="margin-top: 10px;">
+          <label for="accentRange">Left Accent Bar</label>
+          <span class="range-val" id="accentVal">6px</span>
+        </div>
+        <input type="range" id="accentRange" min="0" max="12" step="1" />
+      </div>
+
+      <div class="group toggle-row">
+        <div>
+          <div class="row-title">Auto-adapt for Dark Mode</div>
+          <div class="row-desc">Adjusts tint contrast on dark card backgrounds</div>
+        </div>
+        <label class="switch small">
+          <input type="checkbox" id="darkModeAuto" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- ALERTS PANEL -->
+    <section class="panel" id="panel-alerts" role="tabpanel">
+      <div class="group toggle-row">
+        <div>
+          <div class="row-title">Monitor Incoming Tickets</div>
+          <div class="row-desc">Alerts on new arrivals &amp; priority escalations</div>
+        </div>
+        <label class="switch small">
+          <input type="checkbox" id="alertsEnabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div id="alertsBody">
+        <div class="group">
+          <div class="group-label">Trigger Priorities</div>
+          <div class="prio-toggles" id="alertPriorityToggles"></div>
+        </div>
+
+        <div class="group">
+          <div class="toggle-row compact">
+            <span class="row-title">Play Audio Chime</span>
+            <label class="switch small">
+              <input type="checkbox" id="soundEnabled" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-row" style="margin-top: 8px;">
+            <select id="soundSelect" class="select"></select>
+            <button type="button" class="btn secondary" id="testSoundBtn">Test Sound</button>
+          </div>
+
+          <div class="range-row" style="margin-top: 10px;">
+            <label for="volumeRange">Volume</label>
+            <span class="range-val" id="volumeVal">70%</span>
+          </div>
+          <input type="range" id="volumeRange" min="10" max="100" step="5" />
+        </div>
+
+        <div class="group">
+          <div class="toggle-row compact">
+            <span class="row-title">Fade In &amp; Out Card Pulse</span>
+            <label class="switch small">
+              <input type="checkbox" id="pulseEnabled" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-row" style="margin-top: 8px;">
+            <select id="pulseDurationSelect" class="select">
+              <option value="15">Pulse for 15 sec</option>
+              <option value="30">Pulse for 30 sec</option>
+              <option value="60">Pulse for 60 sec</option>
+              <option value="0">Pulse until clicked</option>
+            </select>
+            <button type="button" class="btn secondary" id="testPulseBtn">Preview Pulse</button>
+          </div>
+          <p class="helper-note">
+            Click any pulsing card to stop its glow. Pulse timer waits until you view the tab.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- MORE PANEL -->
+    <section class="panel" id="panel-more" role="tabpanel">
+      <div class="group">
+        <div class="group-label">Keyword Right-Edge Accents</div>
+        <div class="keyword-list" id="keywordList"></div>
+        <form class="keyword-add" id="keywordAddForm">
+          <input type="color" id="newKeywordColor" value="#e11d48" class="color-swatch" title="Accent color" />
+          <input type="text" id="newKeywordWord" placeholder="Add keyword (e.g. VIP)..." maxlength="40" class="text-input" />
+          <button type="submit" class="btn secondary">Add</button>
+        </form>
+      </div>
+
+      <div class="group">
+        <div class="group-label">Custom Card Selector (Optional)</div>
+        <input type="text" id="customSelectorInput" placeholder="e.g. .pipelineCard (overrides tier 0)" maxlength="200" class="text-input full" />
+      </div>
+
+      <div class="group toggle-row">
+        <div>
+          <div class="row-title">Debug Mode</div>
+          <div class="row-desc">Magenta card outlines + console diagnostics</div>
+        </div>
+        <label class="switch small">
+          <input type="checkbox" id="debugToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="group">
+        <div class="group-label">Share Team Config</div>
+        <div class="btn-row">
+          <button type="button" class="btn secondary" id="exportBtn">Export JSON</button>
+          <button type="button" class="btn secondary" id="importBtn">Import JSON</button>
+          <button type="button" class="btn danger-ghost" id="resetBtn">Reset</button>
+        </div>
+        <input type="file" id="importFile" accept="application/json,.json" class="hidden" />
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="shared/config.js"></script>
+  <script src="shared/audio.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

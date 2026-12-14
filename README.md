@@ -1,63 +1,101 @@
 # SF Kanban Priority Colors
 
-Color-codes Salesforce Lightning Kanban cards by the priority value shown on each card.
+Color-codes Salesforce Lightning Kanban cards by priority, adds live focus filtering and presets, and monitors for incoming or escalated **P1/P2** tickets with audio chimes and fade-in/out card pulsing.
 
-| Priority       | Color  |
-|----------------|--------|
-| P1             | red    |
-| P2             | orange |
-| P3             | yellow |
-| P4, R1, R2, R3 | blue   |
+| Priority       | Default Color |
+|----------------|---------------|
+| P1             | Red           |
+| P2             | Orange        |
+| P3             | Yellow        |
+| P4, R1, R2, R3 | Blue          |
 
-Each card gets a 6px accent bar on its left edge and a tinted background. Neither one changes the layout, so cards don't shift or reflow.
+Each card gets a left accent bar (`inset box-shadow`) and a `color-mix()` tinted background—neither touches layout, so cards never shift or reflow.
+
+---
+
+## Features
+
+- **Toolbar Popup & Synced Settings**: Customize priority colors, tint strength, accent bar width, dark-mode adaptation, and presets (**Default**, **Colorblind / Okabe-Ito**, **Subtle**, **High Contrast**) without editing code. Changes apply live via `storage.sync`.
+- **Incoming P1/P2 Audio & Pulse Alerts**:
+  - Monitors the active Kanban board for **newly arriving** tickets and **escalations** (e.g., `P3 -> P1` or `P2 -> P1`) without false alarms on initial page load or drag-and-drop.
+  - Plays a synthesized Web Audio chime (4 built-in tones + volume control + **Test Sound**) even when the Salesforce tab is in the background.
+  - Smoothly **fades the alerting card's color in and out** with a soft halo glow (configurable for 15s, 30s, 60s, or until clicked). If the tab was hidden when the ticket arrived, the visual pulse timer waits until you view the tab. Click any pulsing card to acknowledge and stop it.
+- **Live Board Counts & Focus Filter**: The toolbar icon badge shows live `P1` (red) / `P2` (orange) / total card counts. Click priority chips inside the popup to focus on specific priorities and dim the rest.
+- **Keyword Right-Edge Accents**: Optionally highlight keywords such as `Escalated` or `Unassigned` with a right-edge accent bar.
+- **Team Config Sharing**: Export and import settings as JSON from the **More** tab so everyone on the team can stay aligned.
+- **Lightning Console & Split View Support**: Keeps Kanban boards colored while viewing records in Split View without accidentally tinting record detail cards, picklist dropdowns, or Priority column headers.
+
+---
 
 ## Install
 
-1. Unzip the folder somewhere permanent. Chrome loads the extension from that folder every time it starts, so don't unzip it into Downloads and delete it later.
+### Chrome (and Edge / Brave)
+
+1. Download or clone this repository into a permanent folder (Chrome loads unpacked extensions from disk on every startup):
    ```bash
-   mkdir -p ~/chrome-extensions && unzip sf-kanban-priority.zip -d ~/chrome-extensions/
+   git clone https://github.com/laivial/sf-kanban-priority.git ~/.chrome-extensions/sf-kanban-priority
    ```
-2. Open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked**, and pick `~/chrome-extensions/sf-kanban-priority`.
+   *(Or run `node scripts/package.mjs` and unzip `dist/sf-kanban-priority-chrome-v*.zip`.)*
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked**, and select the folder.
 3. Refresh your Salesforce tab.
 
-## The one Salesforce-side requirement
+### Firefox (113+)
 
-Kanban cards only show the **first four columns of the list view**. If Priority isn't in those four, it isn't on the card, and the extension has nothing to read.
-Fix it in the list view: gear icon → **Select Fields to Display** → move Priority into the top four.
+1. Build the Firefox package:
+   ```bash
+   node scripts/package.mjs
+   ```
+   This outputs `dist/sf-kanban-priority-firefox-v*.xpi` (with `browser_specific_settings.gecko` configured and Chrome-only keys stripped).
+2. **Temporary testing**: Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `dist/firefox/manifest.json`.
+3. **Permanent team install**: Submit the `.xpi` to Mozilla Add-ons (AMO) as an **Unlisted / Self-Distributed** add-on to obtain a signed `.xpi` that teammates can drag directly into Firefox.
 
-## Config
+---
 
-Everything is in the `CONFIG` block at the top of `content.js`. After editing, click the reload icon on the extension's card in `chrome://extensions`, then refresh the Salesforce tab.
+## The One Salesforce-Side Requirement
 
-- `colors`: hex color for each priority value
-- `tintPercent`: how strong the background tint is (default 22)
-- `tokenRegex`: matches a priority code with an optional one- or two-word label (`P3`, `P3 - Medium`, `R2 - Critical`). A subject that happens to start with "P1 ..." doesn't match
-- `cardSelectorTiers`: what counts as a card container (see below)
+Kanban cards only display the **first four columns of the list view**. If `Priority` isn't in those four, it isn't rendered on the card and the extension has nothing to read.
 
-## How it finds cards
+Fix it in Salesforce: List view gear icon → **Select Fields to Display** → move **Priority** into the top four.
 
-It doesn't rely on Salesforce's class names, because those change from release to release. Instead it:
+---
 
-1. Walks the DOM, including open shadow roots, looking for text nodes whose entire text is a priority value. Because the whole text has to match, a subject like "P1 outage at Ogden" is ignored.
-2. Climbs up from each one, and stops at the first ancestor that holds more than one priority value (that's the column), is taller than 450px, or is mostly empty space (a column with only one card in it).
-3. Picks the outermost element in that range that looks like a card: draggable, then `article`/listitem, then a class containing "card", then `li`.
+## How Incoming Ticket Alerts Work
 
-A MutationObserver plus a 2s fallback rescan keep it in step with drag-and-drop, inline edits, lazy loading and navigation within the Salesforce app.
+- On initial page load (or when switching list views), the extension silently records the current cards as a baseline over a 2.5-second settle window so existing tickets never trigger false alerts.
+- Moving a card between columns preserves its Salesforce record ID and does **not** re-alert.
+- When Salesforce updates the board in place (via live updates, Omni-Channel, or clicking the Kanban Refresh button) or across quick tab reloads, any **new** ticket or **escalated** ticket matching your selected alert priorities triggers the audio chime and fade-in/out pulse.
+- Use **Alerts → Preview Pulse** in the popup to test the sound and fade-in/out animation on an existing card at any time.
 
-Side effect: if you group the Kanban **by Priority**, the column headers get tinted too.
+---
+
+## Development, Testing & Releases
+
+No npm dependencies are required (Node 22+ is used for testing and packaging):
+
+```bash
+# Run automated unit tests
+node --test tests/*.test.mjs
+
+# Build Chrome (.zip) and Firefox (.xpi) packages into dist/
+node scripts/package.mjs
+```
+
+Pushing a Git tag such as `v1.2.0` triggers `.github/workflows/release.yml`, which runs tests, packages both browsers, and publishes a GitHub Release with the `.zip` and `.xpi` assets attached.
+
+---
 
 ## Debugging
 
-In DevTools on the Salesforce tab:
+Turn on **More → Debug Mode** in the popup (or run `localStorage.sfprioDebug = 1` in DevTools on the Salesforce tab and reload):
 
-```js
-localStorage.sfprioDebug = 1      // then reload
-```
+- Detected cards receive a dashed magenta outline.
+- Console prints `[sf-prio] tokens=… cards=… rejected=… pulses=…` with each matched card, record ID, and rejection reason.
+- If Salesforce updates its DOM structure, inspect a card and enter its stable CSS selector under **More → Custom Card Selector** to override Tier 0 matching.
 
-Every detected card gets a dashed magenta outline. The console prints `[sf-prio] tokens=… cards=… rejected=…`, and you can expand it to see each card element and why any priority value was skipped (`multi-token`, `too-tall`, `sparse`). To turn it off: `delete localStorage.sfprioDebug`.
-
-If it picks the wrong element, right-click a card → Inspect, copy the card's stable class, and add it as the first tier in `cardSelectorTiers`, e.g. `'.some-kanban-card-class',`.
+---
 
 ## Permissions
 
-None. The extension only runs content scripts on `*.lightning.force.com` and `*.my.salesforce.com`. It makes no network calls and stores nothing. If your work Chrome is managed, IT policy may block Developer mode or unpacked extensions.
+- `storage`: Saves your color, preset, focus filter, and alert preferences in `storage.sync`.
+- `offscreen` *(Chrome build only; stripped in Firefox `.xpi`)*: Plays synthesized Web Audio alert chimes reliably when a new P1/P2 ticket arrives in a background tab.
+- Runs only on `https://*.lightning.force.com/*` and `https://*.my.salesforce.com/*`. Makes **zero** network requests and collects no data.

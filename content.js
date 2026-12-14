@@ -1,113 +1,156 @@
 /*
  * SF Kanban Priority Colors: content script
  *
- * Colors Salesforce Lightning Kanban cards by the priority value shown on the card.
+ * Colors Salesforce Lightning Kanban cards by priority, supports focus filtering,
+ * dark-mode adaptation, keyword accents, and monitors incoming/escalated P1/P2
+ * tickets with audio alerts + fade-in/out visual pulsing.
  *
- * No hardcoded Salesforce class names here, on purpose: Lightning's generated
- * markup changes between releases. Cards are found structurally instead:
- *
- *   1. Walk the DOM (light DOM + every open shadow root) for text nodes whose
- *      entire trimmed text is a priority token (P1-P4, R1-R3).
- *   2. Climb ancestors from each token. Stop at the first ancestor that holds
- *      more than one token (you've left the card and hit the column/board) or
- *      that's taller than any card would be.
- *   3. Among the ancestors that survived, the outermost card-ish element
- *      (draggable / article / li / role=listitem / class contains "card") wins.
- *
- * Painting uses inline styles with !important, so it works across shadow
- * boundaries and beats SLDS stylesheet rules. Nothing touches layout: the
- * accent bar is an inset box-shadow, not a border.
+ * Cards are found structurally across light DOM and open shadow roots rather than
+ * hardcoding fragile Salesforce class names.
  */
 (() => {
   'use strict';
 
-  // ---------------------------------------------------------------- config --
-  const CONFIG = {
-    colors: {
-      P1: '#dc2626', // red
-      P2: '#f97316', // orange
-      P3: '#facc15', // yellow
-      P4: '#3b82f6', // blue
-      R1: '#3b82f6',
-      R2: '#3b82f6',
-      R3: '#3b82f6',
-    },
+  const CFG = globalThis.SFPRIO_CONFIG;
+  const AUDIO = globalThis.SFPRIO_AUDIO;
+  if (!CFG) return;
 
-    // How much of the priority color gets mixed into the card's own background.
-    tintPercent: 22,
+  // ----------------------------------------------------------------- constants
+  const SCAN_CONFIG = {
+    primaryPathRegex: /^\/lightning\/o\//,
+    secondaryPathRegex: /^\/lightning\/(?:r|n|page)\//,
 
-    // Left accent bar width.
-    accentWidthPx: 6,
-
-    // A text node must match this after trim. Group 1 is the key into `colors`.
-    // Matches "P3", "P3 - Medium", "R2 - Critical" (code plus an optional
-    // one- or two-word label), but not a subject line like "P1 outage at Ogden".
-    tokenRegex: /^(P[1-4]|R[1-3])(?:\s*[-–:]\s*[A-Za-z]+(?:\s[A-Za-z]+)?)?$/i,
-
-    // Only scan on Lightning object pages (list views / Kanban live here).
-    pathRegex: /^\/lightning\/o\//,
-
-    // What a card container can look like, strongest signal first. The first
-    // tier with a match wins; within a tier the outermost match wins, so inner
-    // matches (field <li>s etc.) don't matter. If you pin down Salesforce's
-    // exact card selector, put it first as its own tier.
+    // Strongest signal first; outermost match within a tier wins.
+    // Note: [role="option"] is intentionally omitted so picklist dropdowns are never tinted.
     cardSelectorTiers: [
       '[draggable="true"]',
-      'article, [role="article"], [role="listitem"], [role="option"]',
+      'article, [role="article"], [role="listitem"]',
       '[class*="card" i], [class*="tile" i]',
       'li',
     ],
 
-    // If no tier matches, fall back to the outermost element that passed the
-    // guards (skipped inside tables/grids so list view rows are left alone).
-    fallbackToLargest: true,
+    // Ancestors that disqualify a token from being a Kanban card (list view grids,
+    // picklists, menus, column headers).
+    nonCardAncestorSelector:
+      'table, [role="grid"], [role="treegrid"], [role="listbox"], [role="menu"], ' +
+      '[role="menubar"], [role="combobox"], [role="columnheader"], thead, tfoot, select, option',
 
-    // Guards that stop the climb before it swallows a column:
-    maxCardHeightPx: 450, // anything taller is a column, not a card
-    minFill: 0.5,         // content must fill >= 50% of the element's height (a
-                          // column holding one card is mostly empty space)
-    maxClimb: 15,         // ancestor levels to climb from a token
-    minScanGapMs: 400,    // throttle for mutation-triggered rescans
-    rescanMs: 2000,       // safety-net rescan interval
+    // Elements that look like column headers rather than cards when grouped by Priority.
+    headerLikeSelector:
+      '[role="columnheader"], [role="heading"], [class*="columnHeader" i], [class*="kanbanHeader" i]',
+
+    kanbanContainerSelector: '[class*="kanban" i], [class*="pipeline" i]',
+
+    maxCardHeightPx: 450,
+    minFill: 0.5,
+    maxClimb: 15,
+    minScanGapMs: 400,
+    rescanMs: 2000,
+    hiddenRescanMs: 5000,
+    baselineSettleMs: 2500,
+    emptyBaselineMs: 3500,
+    sessionTtlMs: 10 * 60 * 1000,
+    soundCooldownMs: 2500,
+    pulsePeriodMs: 1500,
   };
 
-  // Debug: in DevTools on the Salesforce tab run
-  //   localStorage.sfprioDebug = 1   (then reload)
-  // to get outlined cards + a console breakdown. `delete localStorage.sfprioDebug` to stop.
-  let DEBUG = false;
-  try { DEBUG = !!localStorage.getItem('sfprioDebug'); } catch (_) { /* storage blocked */ }
-  const log = (...a) => DEBUG && console.log('%c[sf-prio]', 'color:#f97316;font-weight:bold', ...a);
+  // -------------------------------------------------------------------- state
+  let settings = CFG.mergeSettings(null);
+  let localDebugOverride = false;
+  try { localDebugOverride = !!localStorage.getItem('sfprioDebug'); } catch (_) { /* blocked */ }
 
-  // ----------------------------------------------------------------- state --
-  // card element -> { key, target, inlineBg, inlineBgPrio, inlineShadow, inlineShadowPrio, origBg, origShadow }
+  const isDebug = () => localDebugOverride || settings.debug;
+  const log = (...a) => isDebug() && console.log('%c[sf-prio]', 'color:#f97316;font-weight:bold', ...a);
+
+  // card element -> { key, cardId, target, isDark, keywordColor, origBg, origShadow, ... }
   const state = new WeakMap();
   const painted = new Set();
+  const hoveredCards = new WeakSet();
+  const hoverWired = new WeakSet();
   const observedRoots = new WeakSet();
-  let lastSignature = '';
+  const resolved = new WeakMap(); // token element -> card element
+  const rejected = new WeakMap(); // token element -> domRevision when rejected
 
-  // --------------------------------------------------------------- helpers --
+  // Incoming ticket tracking & pulse animation state
+  let currentBoardKey = '';
+  let baselineReady = false;
+  let baselineTimer = null;
+  let knownCardPriorities = new Map(); // cardId -> priorityKey
+  let lastSoundAt = 0;
+
+  // card element -> { cardId, key, elapsedVisibleMs, durationMs, lastFrameAt, dismiss }
+  const activePulses = new Map();
+  // cardId -> { elapsedVisibleMs, durationMs } (preserves pulse if SF replaces DOM node)
+  const pendingPulseById = new Map();
+  const pulsingTargets = new Set();
+  let pulseRafId = null;
+
+  let domRevision = 1;
+  let lastScan = 0;
+  let lastHiddenScan = 0;
+  let scanTimer = null;
+  let lastSignature = '';
+  let lastBadgeSig = '';
+  let lastKnownCounts = {};
+  let lastBoardActive = false;
+
+  // ------------------------------------------------------------------ helpers
+  const hasBox = (r) => r.width > 0 && r.height > 0;
+
   const parentOf = (node) => {
+    if (!node) return null;
     if (node.parentElement) return node.parentElement;
     const p = node.parentNode;
-    return p && p.nodeType === Node.DOCUMENT_FRAGMENT_NODE && p.host ? p.host : null; // hop out of shadow root
+    return p && p.nodeType === Node.DOCUMENT_FRAGMENT_NODE && p.host ? p.host : null;
   };
 
-  const isOpaque = (cssColor) => {
+  const childrenOf = (el) => (el.shadowRoot ? [...el.shadowRoot.children, ...el.children] : [...el.children]);
+
+  function closestAcrossShadow(el, selector, maxDepth = 20) {
+    for (let a = el, d = 0; a && d < maxDepth; a = parentOf(a), d++) {
+      if (a.nodeType === Node.ELEMENT_NODE && a.matches(selector)) return a;
+    }
+    return null;
+  }
+
+  function isOpaque(cssColor) {
     if (!cssColor || cssColor === 'transparent') return false;
-    const m = cssColor.match(/rgba?\(([^)]+)\)/);
-    if (!m) return true; // some other color syntax: assume it paints
-    const parts = m[1].split(/[\s,/]+/).filter(Boolean);
-    return parts.length < 4 || parseFloat(parts[3]) > 0;
-  };
+    const rgb = CFG.parseRgb(cssColor);
+    if (!rgb) return true; // non-rgb color syntax: assume opaque
+    return rgb.a > 0;
+  }
 
-  // Walk light DOM + open shadow roots, collect priority token text nodes.
+  function safeMatches(el, selector) {
+    if (!selector) return false;
+    try {
+      return el.matches(selector);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getActiveTiers() {
+    if (settings.customCardSelector) {
+      return [settings.customCardSelector, ...SCAN_CONFIG.cardSelectorTiers];
+    }
+    return SCAN_CONFIG.cardSelectorTiers;
+  }
+
+  function getPageMode() {
+    const p = location.pathname;
+    if (SCAN_CONFIG.primaryPathRegex.test(p)) return 'primary';
+    if (SCAN_CONFIG.secondaryPathRegex.test(p)) return 'secondary';
+    return 'none';
+  }
+
+  // ------------------------------------------------------- DOM token walking
   function collect(root, tokens, shadowRoots) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     for (let n = walker.currentNode; n; n = walker.nextNode()) {
       if (n.nodeType === Node.TEXT_NODE) {
         const v = n.nodeValue;
-        if (v.length > 64 || !n.parentElement) continue; // cheap prefilter
-        const m = CONFIG.tokenRegex.exec(v.trim());
+        if (!v || v.length > 64 || !n.parentElement) continue;
+        const m = CFG.TOKEN_REGEX.exec(v.trim());
         if (m) tokens.push({ el: n.parentElement, key: m[1].toUpperCase() });
       } else if (n.shadowRoot) {
         shadowRoots.push(n.shadowRoot);
@@ -116,76 +159,158 @@
     }
   }
 
-  // Map every ancestor (within climb range) to how many tokens it contains.
   function countTokensPerAncestor(tokens) {
     const counts = new Map();
     for (const { el } of tokens) {
-      for (let a = el, d = 0; a && d <= CONFIG.maxClimb + 1; a = parentOf(a), d++) {
+      for (let a = el, d = 0; a && d <= SCAN_CONFIG.maxClimb + 1; a = parentOf(a), d++) {
         counts.set(a, (counts.get(a) || 0) + 1);
       }
     }
     return counts;
   }
 
-  // Fraction of an element's height actually occupied by its contents.
-  const range = document.createRange();
+  const measureRange = document.createRange();
   function fill(el, r) {
     if (!hasBox(r)) return 1;
-    range.selectNodeContents(el);
-    const c = range.getBoundingClientRect();
-    if (!hasBox(c)) return 1; // e.g. shadow host whose content lives in the shadow tree
+    measureRange.selectNodeContents(el);
+    const c = measureRange.getBoundingClientRect();
+    if (!hasBox(c)) return 1;
     return (Math.min(c.bottom, r.bottom) - Math.max(c.top, r.top)) / r.height;
   }
 
-  const tierCount = CONFIG.cardSelectorTiers.length;
+  function isColumnHeaderElement(el) {
+    if (el.matches('[draggable="true"]')) return false;
+    if (el.matches(SCAN_CONFIG.headerLikeSelector)) return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/\b(?:column[-_]?header|kanban[-_]?header|pipeline[-_]?header|stage[-_]?header)\b/i.test(cls)) {
+      return true;
+    }
+    return false;
+  }
 
-  function findCard(tokenEl, counts) {
-    const bestByTier = new Array(tierCount).fill(null);
+  function findCard(tokenEl, counts, pageMode) {
+    if (closestAcrossShadow(tokenEl, SCAN_CONFIG.nonCardAncestorSelector)) {
+      return { card: null, via: null, stop: 'non-card-ancestor' };
+    }
+
+    const tiers = getActiveTiers();
+    const bestByTier = new Array(tiers.length).fill(null);
     let lastOk = null;
     let stop = 'max-climb';
     let a = parentOf(tokenEl);
-    for (let d = 0; a && d < CONFIG.maxClimb; d++, a = parentOf(a)) {
+
+    for (let d = 0; a && d < SCAN_CONFIG.maxClimb; d++, a = parentOf(a)) {
       if (a === document.body || a === document.documentElement) { stop = 'hit-body'; break; }
+      if (a.matches(SCAN_CONFIG.nonCardAncestorSelector)) { stop = 'non-card-ancestor'; break; }
       if ((counts.get(a) || 0) > 1) { stop = 'multi-token'; break; }
       const r = a.getBoundingClientRect();
-      if (r.height > CONFIG.maxCardHeightPx) { stop = 'too-tall'; break; }
-      if (fill(a, r) < CONFIG.minFill) { stop = 'sparse'; break; }
+      if (!hasBox(r)) { stop = 'hidden'; break; }
+      if (r.height > SCAN_CONFIG.maxCardHeightPx) { stop = 'too-tall'; break; }
+      if (fill(a, r) < SCAN_CONFIG.minFill) { stop = 'sparse'; break; }
+      if (isColumnHeaderElement(a)) continue;
+
       lastOk = a;
-      for (let t = 0; t < tierCount; t++) {
-        if (a.matches(CONFIG.cardSelectorTiers[t])) { bestByTier[t] = a; break; }
+      for (let t = 0; t < tiers.length; t++) {
+        if (safeMatches(a, tiers[t])) { bestByTier[t] = a; break; }
       }
     }
+
+    // On secondary paths (e.g. Lightning Console /lightning/r/ split view or app pages),
+    // only accept strong Kanban signals so record detail cards are never mis-tinted.
+    if (pageMode === 'secondary') {
+      const strongTierLimit = settings.customCardSelector ? 2 : 1; // custom selector or [draggable="true"]
+      for (let t = 0; t < strongTierLimit && t < bestByTier.length; t++) {
+        if (bestByTier[t]) return { card: bestByTier[t], via: `tier${t}`, stop };
+      }
+      const tier = bestByTier.findIndex(Boolean);
+      if (tier !== -1 && closestAcrossShadow(bestByTier[tier], SCAN_CONFIG.kanbanContainerSelector)) {
+        return { card: bestByTier[tier], via: `kanban-tier${tier}`, stop };
+      }
+      return { card: null, via: null, stop: 'secondary-non-kanban' };
+    }
+
     const tier = bestByTier.findIndex(Boolean);
     if (tier !== -1) return { card: bestByTier[tier], via: `tier${tier}`, stop };
-    if (CONFIG.fallbackToLargest && lastOk && !lastOk.closest('table,[role="grid"],[role="treegrid"],[role="row"]')) {
+    if (lastOk && !closestAcrossShadow(lastOk, SCAN_CONFIG.nonCardAncestorSelector)) {
       return { card: lastOk, via: 'fallback', stop };
     }
     return { card: null, via: null, stop };
   }
 
-  // Cheap re-validation of last scan's answer: card still above the token and
-  // still holding exactly one token.
-  const resolved = new WeakMap(); // token element -> card
   function cachedCard(tokenEl, counts) {
     const card = resolved.get(tokenEl);
     if (!card || !card.isConnected || counts.get(card) !== 1) return null;
-    for (let a = parentOf(tokenEl), d = 0; a && d < CONFIG.maxClimb; a = parentOf(a), d++) {
+    for (let a = parentOf(tokenEl), d = 0; a && d < SCAN_CONFIG.maxClimb; a = parentOf(a), d++) {
       if (a === card) return card;
     }
     return null;
   }
 
-  // The card element itself may be a transparent wrapper with an opaque white
-  // child covering it. Descend through full-bleed children and paint the
-  // innermost opaque one so the tint is actually visible.
-  const childrenOf = (el) => (el.shadowRoot ? [...el.shadowRoot.children, ...el.children] : [...el.children]);
-  const hasBox = (r) => r.width > 0 && r.height > 0;
+  // ------------------------------------------------- card metadata extraction
+  const SF_ID_ATTR_RE = /^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$/;
+  const SF_HREF_ID_RE = /\/lightning\/r\/[^/]+\/([a-zA-Z0-9]{15,18})\b|\/([a-zA-Z0-9]{15,18})(?:\/view|\/|$|\?)/;
 
+  function findHrefRecordId(root, depth = 0) {
+    if (!root || depth > 4) return null;
+    const links = root.querySelectorAll ? root.querySelectorAll('a[href]') : [];
+    for (const a of links) {
+      const href = a.getAttribute('href') || '';
+      const m = SF_HREF_ID_RE.exec(href);
+      if (m) return m[1] || m[2];
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let n = walker.currentNode; n; n = walker.nextNode()) {
+      if (n.shadowRoot) {
+        const found = findHrefRecordId(n.shadowRoot, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function collectText(root, parts = []) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    for (let n = walker.currentNode; n; n = walker.nextNode()) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        const t = n.nodeValue && n.nodeValue.trim();
+        if (t) parts.push(t);
+      } else if (n.shadowRoot) {
+        collectText(n.shadowRoot, parts);
+      }
+    }
+    return parts;
+  }
+
+  function extractCardId(card) {
+    for (const attr of ['data-recordid', 'data-record-id', 'data-id', 'data-key']) {
+      const v = card.getAttribute && card.getAttribute(attr);
+      if (v && SF_ID_ATTR_RE.test(v)) return `sf:${v}`;
+    }
+    const hrefId = findHrefRecordId(card);
+    if (hrefId) return `sf:${hrefId}`;
+
+    // Fallback: stable normalized card text excluding priority token values
+    const parts = collectText(card).filter((t) => !CFG.TOKEN_REGEX.test(t));
+    const norm = parts.join('|').replace(/\s+/g, ' ').trim().slice(0, 140);
+    return norm ? `txt:${norm}` : null;
+  }
+
+  function matchKeywordColor(card) {
+    const activeKeywords = (settings.keywords || []).filter((k) => k.enabled && k.word);
+    if (activeKeywords.length === 0) return null;
+    const fullText = collectText(card).join(' ');
+    for (const kw of activeKeywords) {
+      const escaped = kw.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`\\b${escaped}\\b`, 'i');
+      if (re.test(fullText)) return kw.color;
+    }
+    return null;
+  }
+
+  // --------------------------------------------------------------- paint logic
   function findPaintTarget(card) {
     let el = card;
     let r0 = el.getBoundingClientRect();
-    // LWC host elements are often display:inline wrappers with no box of
-    // their own; hop down to the first child that actually renders.
     for (let i = 0; i < 4 && (!hasBox(r0) || getComputedStyle(el).display === 'inline'); i++) {
       const kids = childrenOf(el);
       const next = kids.find((k) => hasBox(k.getBoundingClientRect()));
@@ -209,119 +334,601 @@
     return target;
   }
 
-  function snapshot(card, key) {
+  function snapshot(card, key, cardId, keywordColor) {
     const target = findPaintTarget(card);
     const cs = getComputedStyle(target);
+    const origRgb = CFG.parseRgb(cs.backgroundColor);
+    const isDark = Boolean(origRgb && origRgb.a > 0 && CFG.relativeLuminance(origRgb) < 0.35);
+
     return {
       key,
+      cardId,
       target,
+      isDark,
+      keywordColor,
       origBg: cs.backgroundColor,
       origShadow: cs.boxShadow,
       inlineBg: target.style.getPropertyValue('background-color'),
       inlineBgPrio: target.style.getPropertyPriority('background-color'),
       inlineShadow: target.style.getPropertyValue('box-shadow'),
       inlineShadowPrio: target.style.getPropertyPriority('box-shadow'),
+      inlineOpacity: card.style.getPropertyValue('opacity'),
+      inlineOpacityPrio: card.style.getPropertyPriority('opacity'),
+      inlineFilter: card.style.getPropertyValue('filter'),
+      inlineFilterPrio: card.style.getPropertyPriority('filter'),
+      inlineTransition: target.style.getPropertyValue('transition'),
+      inlineTransitionPrio: target.style.getPropertyPriority('transition'),
+      appliedSig: '',
     };
   }
 
-  function apply(card, s) {
-    const color = CONFIG.colors[s.key];
+  function buildStyles(s, opts = {}) {
+    const color = settings.colors[s.key] || CFG.DEFAULT_SETTINGS.colors[s.key] || '#3b82f6';
     const base = isOpaque(s.origBg) ? s.origBg : 'transparent';
-    const accent = `inset ${CONFIG.accentWidthPx}px 0 0 0 ${color}`;
-    const shadow = s.origShadow && s.origShadow !== 'none' ? `${accent}, ${s.origShadow}` : accent;
-    s.target.style.setProperty('background-color', `color-mix(in srgb, ${color} ${CONFIG.tintPercent}%, ${base})`, 'important');
-    s.target.style.setProperty('box-shadow', shadow, 'important');
-    if (DEBUG) card.style.setProperty('outline', '2px dashed #d946ef', 'important');
-    card.dataset.sfprio = s.key; // visible in DevTools
-    state.set(card, s);
-    painted.add(card);
+
+    let tint = typeof opts.tintOverride === 'number' ? opts.tintOverride : settings.tintPercent;
+    if (settings.darkModeAuto && s.isDark && typeof opts.tintOverride !== 'number') {
+      // Dark backgrounds absorb low tint percentages; lift slightly and cap bright yellow glare.
+      const isYellowish = s.key === 'P3';
+      tint = isYellowish ? Math.min(28, tint + 3) : Math.min(46, tint + 7);
+    }
+    if (opts.hovered && typeof opts.tintOverride !== 'number') {
+      tint = Math.min(55, tint + 6);
+    }
+
+    const shadows = [];
+    if (settings.accentWidthPx > 0) {
+      shadows.push(`inset ${settings.accentWidthPx}px 0 0 0 ${color}`);
+    }
+    if (s.keywordColor) {
+      shadows.push(`inset -4px 0 0 0 ${s.keywordColor}`);
+    }
+    if (opts.glowStrength && opts.glowStrength > 0.01) {
+      const g = opts.glowStrength;
+      const borderWidth = (1 + g * 1.5).toFixed(1);
+      const borderPct = Math.round(35 + g * 65);
+      const haloPx = Math.round(4 + g * 14);
+      const haloPct = Math.round(15 + g * 45);
+      shadows.push(`inset 0 0 0 ${borderWidth}px color-mix(in srgb, ${color} ${borderPct}%, transparent)`);
+      shadows.push(`0 0 ${haloPx}px color-mix(in srgb, ${color} ${haloPct}%, transparent)`);
+    }
+    if (s.origShadow && s.origShadow !== 'none') {
+      shadows.push(s.origShadow);
+    }
+
+    return {
+      bg: `color-mix(in srgb, ${color} ${Math.round(tint)}%, ${base})`,
+      shadow: shadows.length > 0 ? shadows.join(', ') : 'none',
+    };
   }
 
-  // Has Salesforce re-rendered and wiped our inline styles?
-  const stillApplied = (s) => s.target.style.getPropertyPriority('background-color') === 'important'
-    && s.target.style.getPropertyValue('background-color').includes('color-mix');
+  function wireHover(card) {
+    if (hoverWired.has(card)) return;
+    hoverWired.add(card);
+    card.addEventListener('mouseenter', () => {
+      hoveredCards.add(card);
+      const s = state.get(card);
+      if (s && !activePulses.has(card)) {
+        const styled = buildStyles(s, { hovered: true });
+        s.target.style.setProperty('background-color', styled.bg, 'important');
+        mo.takeRecords();
+      }
+    }, { passive: true });
+    card.addEventListener('mouseleave', () => {
+      hoveredCards.delete(card);
+      const s = state.get(card);
+      if (s && !activePulses.has(card)) {
+        const styled = buildStyles(s, { hovered: false });
+        s.target.style.setProperty('background-color', styled.bg, 'important');
+        mo.takeRecords();
+      }
+    }, { passive: true });
+  }
 
-  function unpaint(card) {
+  function applyFocusState(card, s) {
+    const focus = settings.focusPriorities || [];
+    const dimmed = focus.length > 0 && !focus.includes(s.key) && !activePulses.has(card);
+    if (dimmed) {
+      card.style.setProperty('opacity', '0.32', 'important');
+      card.style.setProperty('filter', 'saturate(0.35)', 'important');
+      card.dataset.sfprioDimmed = '1';
+    } else if (card.dataset.sfprioDimmed) {
+      const restore = (prop, val, prio) => (val ? card.style.setProperty(prop, val, prio) : card.style.removeProperty(prop));
+      restore('opacity', s.inlineOpacity, s.inlineOpacityPrio);
+      restore('filter', s.inlineFilter, s.inlineFilterPrio);
+      delete card.dataset.sfprioDimmed;
+    }
+  }
+
+  function styleSignature(key, keywordColor) {
+    const color = settings.colors[key] || '';
+    return `${key}|${color}|${settings.tintPercent}|${settings.accentWidthPx}|${settings.darkModeAuto ? 1 : 0}|${keywordColor || ''}|${isDebug() ? 1 : 0}`;
+  }
+
+  function apply(card, s) {
+    wireHover(card);
+    if (!activePulses.has(card)) {
+      const styled = buildStyles(s, { hovered: hoveredCards.has(card) });
+      s.target.style.setProperty('background-color', styled.bg, 'important');
+      s.target.style.setProperty('box-shadow', styled.shadow, 'important');
+    }
+    if (isDebug()) {
+      card.style.setProperty('outline', '2px dashed #d946ef', 'important');
+    } else {
+      card.style.removeProperty('outline');
+    }
+    s.appliedSig = styleSignature(s.key, s.keywordColor);
+    card.dataset.sfprio = s.key;
+    state.set(card, s);
+    painted.add(card);
+    applyFocusState(card, s);
+  }
+
+  const stillApplied = (s) =>
+    s.target.style.getPropertyPriority('background-color') === 'important' &&
+    s.target.style.getPropertyValue('background-color').includes('color-mix');
+
+  function unpaint(card, preservePendingPulse = false) {
+    stopPulse(card, false, !preservePendingPulse);
     const s = state.get(card);
     if (s) {
-      const restore = (prop, val, prio) => (val ? s.target.style.setProperty(prop, val, prio) : s.target.style.removeProperty(prop));
-      restore('background-color', s.inlineBg, s.inlineBgPrio);
-      restore('box-shadow', s.inlineShadow, s.inlineShadowPrio);
+      const restoreTarget = (prop, val, prio) =>
+        (val ? s.target.style.setProperty(prop, val, prio) : s.target.style.removeProperty(prop));
+      const restoreCard = (prop, val, prio) =>
+        (val ? card.style.setProperty(prop, val, prio) : card.style.removeProperty(prop));
+
+      restoreTarget('background-color', s.inlineBg, s.inlineBgPrio);
+      restoreTarget('box-shadow', s.inlineShadow, s.inlineShadowPrio);
+      restoreTarget('transition', s.inlineTransition, s.inlineTransitionPrio);
+      if (card.dataset.sfprioDimmed) {
+        restoreCard('opacity', s.inlineOpacity, s.inlineOpacityPrio);
+        restoreCard('filter', s.inlineFilter, s.inlineFilterPrio);
+        delete card.dataset.sfprioDimmed;
+      }
     }
     card.style.removeProperty('outline');
     delete card.dataset.sfprio;
+    delete card.dataset.sfprioAlert;
     state.delete(card);
     painted.delete(card);
   }
 
-  // ------------------------------------------------------------------ scan --
-  let lastScan = 0;
-  let timer = null;
-
-  function schedule() {
-    if (timer) return;
-    const wait = Math.max(150, CONFIG.minScanGapMs - (performance.now() - lastScan));
-    timer = setTimeout(() => { timer = null; scan(); }, wait);
+  function unpaintAll() {
+    for (const card of [...painted]) unpaint(card);
+    pendingPulseById.clear();
   }
 
-  function scan() {
-    lastScan = performance.now();
+  // ----------------------------------------- incoming alerts & pulse animation
+  function sessionKeyFor(boardKey) {
+    return `sfprio_known_${boardKey}`;
+  }
 
-    if (!CONFIG.pathRegex.test(location.pathname)) {
-      for (const card of [...painted]) unpaint(card);
+  function loadSessionBaseline(boardKey) {
+    try {
+      const raw = sessionStorage.getItem(sessionKeyFor(boardKey));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.ts !== 'number' || Date.now() - parsed.ts > SCAN_CONFIG.sessionTtlMs) {
+        return null;
+      }
+      if (!Array.isArray(parsed.entries) || parsed.entries.length === 0) return null;
+      return new Map(parsed.entries);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveSessionBaseline(boardKey, map) {
+    try {
+      if (!boardKey || map.size === 0) return;
+      const entries = [...map.entries()].slice(-400);
+      sessionStorage.setItem(sessionKeyFor(boardKey), JSON.stringify({ ts: Date.now(), entries }));
+    } catch (_) {
+      // sessionStorage full or blocked
+    }
+  }
+
+  function resetBoardBaseline(boardKey) {
+    currentBoardKey = boardKey;
+    if (baselineTimer) {
+      clearTimeout(baselineTimer);
+      baselineTimer = null;
+    }
+    dismissAllPulses();
+
+    const restored = loadSessionBaseline(boardKey);
+    if (restored) {
+      knownCardPriorities = restored;
+      baselineReady = true;
+      log('restored session baseline', restored.size, 'cards for', boardKey);
       return;
     }
 
+    knownCardPriorities = new Map();
+    baselineReady = false;
+    // Even if the board starts empty, arm monitoring after emptyBaselineMs so the first arriving P1 alerts.
+    baselineTimer = setTimeout(() => {
+      baselineTimer = null;
+      baselineReady = true;
+      log('baseline armed (empty/idle settle)', knownCardPriorities.size, 'cards');
+    }, SCAN_CONFIG.emptyBaselineMs);
+  }
+
+  function markCardsSeenDuringBaseline() {
+    if (baselineReady) return;
+    // Once first cards appear, settle after baselineSettleMs so progressive column loading doesn't false-alarm.
+    if (baselineTimer) clearTimeout(baselineTimer);
+    baselineTimer = setTimeout(() => {
+      baselineTimer = null;
+      baselineReady = true;
+      saveSessionBaseline(currentBoardKey, knownCardPriorities);
+      log('baseline armed', knownCardPriorities.size, 'cards');
+    }, SCAN_CONFIG.baselineSettleMs);
+  }
+
+  function playAlertSound(priority) {
+    if (!settings.alerts.soundEnabled) return;
+    const now = Date.now();
+    if (now - lastSoundAt < SCAN_CONFIG.soundCooldownMs) return;
+    lastSoundAt = now;
+
+    const payload = {
+      type: 'SFPRIO_ALERT_SOUND',
+      sound: settings.alerts.sound,
+      volume: settings.alerts.volume,
+      priority,
+    };
+
+    try {
+      chrome.runtime.sendMessage(payload, (res) => {
+        if (chrome.runtime.lastError || !res || !res.played) {
+          // Fallback: play in-page via unlocked Web Audio context
+          if (AUDIO) {
+            AUDIO.playAlertSound(payload.sound, payload.volume, payload.priority);
+          }
+        }
+      });
+    } catch (_) {
+      if (AUDIO) {
+        AUDIO.playAlertSound(payload.sound, payload.volume, payload.priority);
+      }
+    }
+  }
+
+  function startPulse(card, overrideDurationSec, existingElapsedMs = 0) {
+    const s = state.get(card);
+    if (!s || !s.target || !s.target.isConnected) return;
+
+    if (activePulses.has(card)) return;
+
+    const sec = typeof overrideDurationSec === 'number'
+      ? overrideDurationSec
+      : settings.alerts.pulseDurationSec;
+    const durationMs = sec > 0 ? sec * 1000 : 0; // 0 = until clicked
+
+    const dismiss = () => {
+      stopPulse(card, true);
+      reportCounts(lastKnownCounts, lastBoardActive, true);
+    };
+    card.addEventListener('click', dismiss, { capture: true, once: true });
+
+    activePulses.set(card, {
+      cardId: s.cardId,
+      key: s.key,
+      elapsedVisibleMs: existingElapsedMs,
+      durationMs,
+      lastFrameAt: null,
+      dismiss,
+    });
+    if (s.cardId) {
+      pendingPulseById.set(s.cardId, { elapsedVisibleMs: existingElapsedMs, durationMs });
+    }
+    pulsingTargets.add(s.target);
+    card.dataset.sfprioAlert = '1';
+    applyFocusState(card, s); // ensure pulsing alert card is never dimmed
+
+    ensurePulseLoop();
+  }
+
+  function stopPulse(card, restoreSteadyStyle = true, clearPending = true) {
+    const entry = activePulses.get(card);
+    if (!entry) return;
+
+    card.removeEventListener('click', entry.dismiss, { capture: true });
+    activePulses.delete(card);
+    if (clearPending && entry.cardId) pendingPulseById.delete(entry.cardId);
+    delete card.dataset.sfprioAlert;
+
+    const s = state.get(card);
+    if (s && s.target) {
+      pulsingTargets.delete(s.target);
+      if (restoreSteadyStyle && s.target.isConnected) {
+        const styled = buildStyles(s, { hovered: hoveredCards.has(card) });
+        s.target.style.setProperty('background-color', styled.bg, 'important');
+        s.target.style.setProperty('box-shadow', styled.shadow, 'important');
+        applyFocusState(card, s);
+        mo.takeRecords();
+      }
+    }
+
+    if (activePulses.size === 0 && pulseRafId !== null) {
+      cancelAnimationFrame(pulseRafId);
+      pulseRafId = null;
+    }
+  }
+
+  function dismissAllPulses() {
+    pendingPulseById.clear();
+    for (const card of [...activePulses.keys()]) {
+      stopPulse(card, true);
+    }
+    reportCounts(lastKnownCounts, lastBoardActive, true);
+  }
+
+  function ensurePulseLoop() {
+    if (pulseRafId !== null || activePulses.size === 0 || document.hidden) return;
+    pulseRafId = requestAnimationFrame(stepPulses);
+  }
+
+  function stepPulses(now) {
+    pulseRafId = null;
+    if (activePulses.size === 0 || document.hidden) {
+      for (const entry of activePulses.values()) entry.lastFrameAt = null;
+      return;
+    }
+
+    const finished = [];
+    const baseTint = settings.tintPercent;
+    const minTint = Math.max(4, Math.round(baseTint * 0.25));
+    const maxTint = Math.min(62, Math.max(baseTint + 32, 48));
+
+    for (const [card, entry] of activePulses.entries()) {
+      const s = state.get(card);
+      if (!s || !card.isConnected || !s.target.isConnected) {
+        activePulses.delete(card);
+        if (s && s.target) pulsingTargets.delete(s.target);
+        continue;
+      }
+
+      if (entry.lastFrameAt !== null) {
+        const dt = Math.min(120, Math.max(0, now - entry.lastFrameAt));
+        entry.elapsedVisibleMs += dt;
+      }
+      entry.lastFrameAt = now;
+
+      if (entry.cardId) {
+        pendingPulseById.set(entry.cardId, {
+          elapsedVisibleMs: entry.elapsedVisibleMs,
+          durationMs: entry.durationMs,
+        });
+      }
+
+      if (entry.durationMs > 0 && entry.elapsedVisibleMs >= entry.durationMs) {
+        finished.push(card);
+        continue;
+      }
+
+      // Smooth fade-in / fade-out sine wave (0 -> 1 -> 0 every pulsePeriodMs)
+      const phase = (entry.elapsedVisibleMs / SCAN_CONFIG.pulsePeriodMs) * Math.PI * 2;
+      const wave = 0.5 - 0.5 * Math.cos(phase);
+      const tintNow = minTint + (maxTint - minTint) * wave;
+
+      const styled = buildStyles(s, { tintOverride: tintNow, glowStrength: wave });
+      s.target.style.setProperty('background-color', styled.bg, 'important');
+      s.target.style.setProperty('box-shadow', styled.shadow, 'important');
+    }
+
+    for (const card of finished) {
+      stopPulse(card, true);
+    }
+    if (finished.length > 0) {
+      reportCounts(lastKnownCounts, lastBoardActive, true);
+    }
+
+    if (activePulses.size > 0 && !document.hidden) {
+      pulseRafId = requestAnimationFrame(stepPulses);
+    }
+  }
+
+  // ------------------------------------------------------- badge / state sync
+  function reportCounts(counts, boardActive, force = false) {
+    lastKnownCounts = counts;
+    lastBoardActive = boardActive;
+    const sig = `${settings.enabled ? 1 : 0}|${boardActive ? 1 : 0}|${activePulses.size}|${JSON.stringify(counts)}`;
+    if (!force && sig === lastBadgeSig) return;
+    lastBadgeSig = sig;
+
+    try {
+      chrome.runtime.sendMessage({
+        type: 'SFPRIO_COUNTS',
+        counts,
+        enabled: settings.enabled,
+        activePulses: activePulses.size,
+        boardActive,
+      }, () => { void chrome.runtime.lastError; });
+    } catch (_) {
+      // Extension context invalidated on reload
+    }
+  }
+
+  // --------------------------------------------------------------------- scan
+  function schedule(delayOverride) {
+    if (scanTimer) return;
+    const minGap = typeof delayOverride === 'number' ? delayOverride : SCAN_CONFIG.minScanGapMs;
+    const wait = Math.max(120, minGap - (performance.now() - lastScan));
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      scan();
+    }, wait);
+  }
+
+  function scan() {
+    if (document.hidden) {
+      // Skip hidden-tab scans completely unless incoming alerts are actively monitoring.
+      if (!settings.enabled || !settings.alerts.enabled) return;
+      const now = performance.now();
+      if (now - lastHiddenScan < SCAN_CONFIG.hiddenRescanMs) return;
+      lastHiddenScan = now;
+    }
+
+    lastScan = performance.now();
+
+    if (!settings.enabled) {
+      unpaintAll();
+      reportCounts({}, false);
+      return;
+    }
+
+    const pageMode = getPageMode();
+    if (pageMode === 'none') {
+      unpaintAll();
+      reportCounts({}, false);
+      return;
+    }
+
+    const boardKey = `${location.pathname}${location.search}`;
+    if (!currentBoardKey || (pageMode === 'primary' && boardKey !== currentBoardKey)) {
+      resetBoardBaseline(boardKey);
+    }
+
+    // 1. Collect priority tokens across light DOM & open shadow roots.
     const tokens = [];
     const shadowRoots = [];
     collect(document.documentElement, tokens, shadowRoots);
     for (const sr of shadowRoots) observe(sr);
 
-    const counts = countTokensPerAncestor(tokens);
+    const countsByAncestor = countTokensPerAncestor(tokens);
 
-    // Read phase: resolve cards + measure before writing anything (avoids layout thrash).
-    const work = [];
+    // 2. Resolve cards & plan work (pure reads / cache checks).
     const seen = new Set();
+    const seenCardsMeta = [];
+    const work = [];
     const rejects = [];
+    const priorityCounts = {};
+
     for (const t of tokens) {
-      let card = cachedCard(t.el, counts);
+      let card = cachedCard(t.el, countsByAncestor);
       let via = 'cache';
       if (!card) {
-        const res = findCard(t.el, counts);
-        if (!res.card) { rejects.push({ token: t.key, el: t.el, stop: res.stop }); continue; }
+        if (rejected.get(t.el) === domRevision) continue;
+        const res = findCard(t.el, countsByAncestor, pageMode);
+        if (!res.card) {
+          rejected.set(t.el, domRevision);
+          rejects.push({ token: t.key, el: t.el, stop: res.stop });
+          continue;
+        }
         ({ card, via } = res);
         resolved.set(t.el, card);
       }
+
       if (seen.has(card)) continue;
       seen.add(card);
-      const prev = state.get(card);
-      if (prev && prev.key === t.key && prev.target.isConnected && stillApplied(prev)) continue;
-      work.push({ card, key: t.key, via, prev });
-    }
-    const snaps = work.map((w) => {
-      if (w.prev) {
-        // Priority changed: restore originals before re-measuring.
-        // Styles wiped by a re-render: just forget; restoring would clobber Salesforce's fresh inline styles.
-        if (w.prev.target.isConnected && stillApplied(w.prev)) unpaint(w.card);
-        else { state.delete(w.card); painted.delete(w.card); }
-      }
-      return snapshot(w.card, w.key);
-    });
 
-    // Write phase.
+      priorityCounts[t.key] = (priorityCounts[t.key] || 0) + 1;
+      const cardId = extractCardId(card);
+      const keywordColor = matchKeywordColor(card);
+      seenCardsMeta.push({ card, key: t.key, cardId });
+
+      const prev = state.get(card);
+      const expectedSig = styleSignature(t.key, keywordColor);
+      if (
+        prev &&
+        prev.appliedSig === expectedSig &&
+        prev.target.isConnected &&
+        stillApplied(prev)
+      ) {
+        prev.cardId = cardId;
+        applyFocusState(card, prev);
+        continue;
+      }
+
+      work.push({ card, key: t.key, cardId, keywordColor, via, prev });
+    }
+
+    // 3. Batched unpaint writes for cards needing re-measurement (prevents layout thrash).
+    for (const w of work) {
+      if (w.prev) {
+        if (w.prev.target.isConnected && stillApplied(w.prev)) {
+          unpaint(w.card, true);
+        } else {
+          stopPulse(w.card, false, false);
+          state.delete(w.card);
+          painted.delete(w.card);
+        }
+      }
+    }
+
+    // 4. Batched DOM measurement reads.
+    const snaps = work.map((w) => snapshot(w.card, w.key, w.cardId, w.keywordColor));
+
+    // 5. Batched DOM style writes.
     work.forEach((w, i) => apply(w.card, Object.assign(snaps[i], { via: w.via })));
 
-    // Anything painted last time that isn't a card anymore gets cleaned up.
-    for (const card of [...painted]) if (!seen.has(card)) unpaint(card);
+    // Clean up cards that disappeared from the board (keep pending pulse briefly in case SF remounts).
+    for (const card of [...painted]) {
+      if (!seen.has(card)) unpaint(card, true);
+    }
 
-    if (DEBUG) {
-      const sig = `${tokens.length}/${seen.size}/${rejects.length}`;
+    // Discard mutation records generated by our own inline style writes so we don't trigger a no-op rescan.
+    mo.takeRecords();
+
+    // 6. Incoming ticket monitoring (new P1/P2 arrivals & escalations).
+    if (seenCardsMeta.length > 0) {
+      if (!baselineReady) {
+        for (const item of seenCardsMeta) {
+          if (item.cardId) knownCardPriorities.set(item.cardId, item.key);
+        }
+        markCardsSeenDuringBaseline();
+      } else {
+        const newlyAlerted = [];
+        for (const item of seenCardsMeta) {
+          if (!item.cardId) continue;
+
+          // Re-attach pulse if Salesforce re-rendered a currently pulsing card element
+          if (pendingPulseById.has(item.cardId) && !activePulses.has(item.card) && settings.alerts.pulseEnabled) {
+            const p = pendingPulseById.get(item.cardId);
+            const durSec = p.durationMs > 0 ? p.durationMs / 1000 : 0;
+            startPulse(item.card, durSec, p.elapsedVisibleMs);
+          }
+
+          if (
+            settings.alerts.enabled &&
+            CFG.shouldAlertCard(item.cardId, item.key, knownCardPriorities, settings.alerts.priorities)
+          ) {
+            newlyAlerted.push(item);
+          }
+          knownCardPriorities.set(item.cardId, item.key);
+        }
+
+        saveSessionBaseline(currentBoardKey, knownCardPriorities);
+
+        if (newlyAlerted.length > 0) {
+          log('incoming/escalated alert cards:', newlyAlerted.map((a) => `${a.key}(${a.cardId})`));
+          newlyAlerted.sort((a, b) => (CFG.PRIORITY_RANK[a.key] || 99) - (CFG.PRIORITY_RANK[b.key] || 99));
+          playAlertSound(newlyAlerted[0].key);
+
+          if (settings.alerts.pulseEnabled) {
+            for (const item of newlyAlerted) {
+              startPulse(item.card);
+            }
+          }
+        }
+      }
+    }
+
+    reportCounts(priorityCounts, seen.size > 0 || pageMode === 'primary');
+
+    if (isDebug()) {
+      const sig = `${tokens.length}/${seen.size}/${rejects.length}/${activePulses.size}`;
       if (sig !== lastSignature) {
         lastSignature = sig;
-        console.groupCollapsed(`[sf-prio] tokens=${tokens.length} cards=${seen.size} rejected=${rejects.length} shadowRoots=${shadowRoots.length}`);
+        console.groupCollapsed(
+          `[sf-prio] tokens=${tokens.length} cards=${seen.size} rejected=${rejects.length} ` +
+          `pulses=${activePulses.size} shadowRoots=${shadowRoots.length} mode=${pageMode}`
+        );
         for (const card of seen) {
           const s = state.get(card);
-          console.log(s?.key, `(${s?.via})`, card, '-> painted', s?.target);
+          console.log(s?.key, `(${s?.via})`, s?.cardId, card, '-> painted', s?.target);
         }
         for (const r of rejects) console.warn('rejected', r.token, `(${r.stop})`, r.el);
         console.groupEnd();
@@ -329,18 +936,136 @@
     }
   }
 
-  // --------------------------------------------------------------- observe --
-  const mo = new MutationObserver(schedule);
+  // ----------------------------------------------------------------- observe
+  const mo = new MutationObserver((records) => {
+    let relevant = false;
+    let structural = false;
+    for (const r of records) {
+      if (r.type === 'attributes' && r.attributeName === 'style' && pulsingTargets.has(r.target)) {
+        continue;
+      }
+      relevant = true;
+      if (r.type === 'childList' || r.type === 'characterData') {
+        structural = true;
+      }
+    }
+    if (structural) domRevision++;
+    if (relevant) schedule();
+  });
+
   function observe(root) {
     if (observedRoots.has(root)) return;
     observedRoots.add(root);
-    // style attribute is watched so a re-render that wipes our inline styles gets
-    // repainted right away. Our own writes cost one extra no-op scan, not a loop.
-    mo.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style'] });
+    mo.observe(root, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['style'],
+    });
   }
 
+  // ------------------------------------------------ storage & runtime wiring
+  function applyNewSettings(raw) {
+    const prevSelector = settings.customCardSelector;
+    settings = CFG.mergeSettings(raw);
+
+    if (prevSelector !== settings.customCardSelector) {
+      domRevision++;
+    }
+    if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.pulseEnabled) {
+      dismissAllPulses();
+    }
+    schedule(50);
+  }
+
+  function loadSettings() {
+    if (!chrome.storage || !chrome.storage.sync) {
+      schedule(50);
+      return;
+    }
+    chrome.storage.sync.get(CFG.STORAGE_KEY, (res) => {
+      if (!chrome.runtime.lastError && res && res[CFG.STORAGE_KEY]) {
+        settings = CFG.mergeSettings(res[CFG.STORAGE_KEY]);
+      }
+      schedule(50);
+    });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'sync' && changes[CFG.STORAGE_KEY]) {
+        applyNewSettings(changes[CFG.STORAGE_KEY].newValue);
+      }
+    });
+  }
+
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || !msg.type) return false;
+
+      if (msg.type === 'SFPRIO_QUERY_STATE') {
+        sendResponse({
+          counts: lastKnownCounts,
+          activePulses: activePulses.size,
+          boardActive: lastBoardActive,
+          enabled: settings.enabled,
+          baselineReady,
+        });
+        return false;
+      }
+
+      if (msg.type === 'SFPRIO_DISMISS_PULSES') {
+        dismissAllPulses();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (msg.type === 'SFPRIO_TEST_PULSE') {
+        // Pick the highest-priority visible painted card to demonstrate the fade-in/out pulse.
+        const candidates = [...painted]
+          .filter((c) => c.isConnected && state.has(c))
+          .sort((a, b) => {
+            const ka = state.get(a)?.key;
+            const kb = state.get(b)?.key;
+            return (CFG.PRIORITY_RANK[ka] || 99) - (CFG.PRIORITY_RANK[kb] || 99);
+          });
+
+        if (candidates.length === 0) {
+          sendResponse({ ok: false, reason: 'no-cards' });
+          return false;
+        }
+        const targetCard = candidates[0];
+        const key = state.get(targetCard)?.key || 'P1';
+        stopPulse(targetCard, true);
+        startPulse(targetCard, 10);
+        try { targetCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) { /* noop */ }
+        reportCounts(lastKnownCounts, lastBoardActive, true);
+        sendResponse({ ok: true, key });
+        return false;
+      }
+
+      return false;
+    });
+  }
+
+  // Unlock fallback in-page Web Audio context on first user gesture
+  const unlockOnce = () => {
+    if (AUDIO) AUDIO.unlockAudio();
+  };
+  window.addEventListener('pointerdown', unlockOnce, { capture: true, passive: true, once: true });
+  window.addEventListener('keydown', unlockOnce, { capture: true, passive: true, once: true });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      ensurePulseLoop();
+      schedule(50);
+    }
+  });
+
+  window.addEventListener('popstate', () => schedule(100));
+  window.addEventListener('hashchange', () => schedule(100));
+
   observe(document.documentElement);
-  setInterval(schedule, CONFIG.rescanMs); // safety net for closed shadow roots / missed mutations
-  schedule();
+  setInterval(() => schedule(), SCAN_CONFIG.rescanMs);
+  loadSettings();
   log('loaded', location.href);
 })();

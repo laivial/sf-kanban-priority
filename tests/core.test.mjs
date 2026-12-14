@@ -1,0 +1,163 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const CFG = require(path.join(ROOT, 'shared/config.js'));
+
+test('TOKEN_REGEX matches valid priority tokens and rejects subject lines', () => {
+  const valid = [
+    ['P1', 'P1'],
+    ['P2', 'P2'],
+    ['p3', 'P3'],
+    ['P4', 'P4'],
+    ['R1', 'R1'],
+    ['R2 - Critical', 'R2'],
+    ['P1 - High Priority', 'P1'],
+    ['P3: Medium', 'P3'],
+    ['P2 – Urgent', 'P2'],
+  ];
+
+  for (const [input, expected] of valid) {
+    const m = CFG.TOKEN_REGEX.exec(input);
+    assert.ok(m, `Expected "${input}" to match`);
+    assert.equal(m[1].toUpperCase(), expected);
+  }
+
+  const invalid = [
+    'P1 outage at Ogden',
+    'P5',
+    'R4',
+    'Case P1',
+    'Priority: P1',
+    'P1 - Database cluster down in production',
+    '',
+  ];
+
+  for (const input of invalid) {
+    assert.equal(CFG.TOKEN_REGEX.exec(input), null, `Expected "${input}" NOT to match`);
+  }
+});
+
+test('mergeSettings sanitizes invalid inputs and preserves valid defaults', () => {
+  const merged = CFG.mergeSettings({
+    enabled: false,
+    tintPercent: 999,
+    accentWidthPx: -5,
+    colors: { P1: 'not-a-hex', P2: '#112233' },
+    focusPriorities: ['P1', 'INVALID', 'P1'],
+    alerts: {
+      enabled: true,
+      priorities: ['P1', 'BOGUS'],
+      sound: 'nonexistent',
+      volume: 42,
+      pulseDurationSec: 999,
+    },
+    keywords: [
+      { word: '  VIP  ', color: '#ff00aa', enabled: true },
+      { word: 'vip', color: '#000000', enabled: false }, // duplicate case-insensitively
+      { word: '', color: '#ffffff', enabled: true },
+    ],
+  });
+
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.tintPercent, 50);
+  assert.equal(merged.accentWidthPx, 0);
+  assert.equal(merged.colors.P1, CFG.DEFAULT_SETTINGS.colors.P1);
+  assert.equal(merged.colors.P2, '#112233');
+  assert.deepEqual(merged.focusPriorities, ['P1']);
+  assert.deepEqual(merged.alerts.priorities, ['P1']);
+  assert.equal(merged.alerts.sound, 'chime');
+  assert.equal(merged.alerts.volume, 1);
+  assert.equal(merged.alerts.pulseDurationSec, 30);
+  assert.equal(merged.keywords.length, 1);
+  assert.deepEqual(merged.keywords[0], { word: 'VIP', color: '#ff00aa', enabled: true });
+});
+
+test('applyPreset applies colorblind and subtle presets cleanly', () => {
+  const base = CFG.mergeSettings(null);
+  const cb = CFG.applyPreset(base, 'colorblind');
+  assert.equal(cb.preset, 'colorblind');
+  assert.equal(cb.colors.P1, '#d55e00');
+  assert.equal(cb.colors.P3, '#56b4e9');
+
+  const subtle = CFG.applyPreset(cb, 'subtle');
+  assert.equal(subtle.preset, 'subtle');
+  assert.equal(subtle.tintPercent, 11);
+  assert.equal(subtle.accentWidthPx, 4);
+});
+
+test('parseRgb and relativeLuminance distinguish light vs dark card surfaces', () => {
+  const white = CFG.parseRgb('rgb(255, 255, 255)');
+  assert.ok(white);
+  assert.ok(CFG.relativeLuminance(white) > 0.9);
+
+  const darkSlate = CFG.parseRgb('rgba(15, 23, 42, 1)');
+  assert.ok(darkSlate);
+  assert.ok(CFG.relativeLuminance(darkSlate) < 0.1);
+
+  const transparent = CFG.parseRgb('rgba(0, 0, 0, 0)');
+  assert.equal(transparent.a, 0);
+});
+
+test('shouldAlertCard handles new arrivals, drag-and-drop, and escalations accurately', () => {
+  const known = new Map([
+    ['sf:500000000000001', 'P1'],
+    ['sf:500000000000002', 'P2'],
+    ['sf:500000000000003', 'P3'],
+  ]);
+  const alertPrios = ['P1', 'P2'];
+
+  // Brand-new P1 & P2 -> alert
+  assert.equal(CFG.shouldAlertCard('sf:500000000000099', 'P1', known, alertPrios), true);
+  assert.equal(CFG.shouldAlertCard('sf:500000000000098', 'P2', known, alertPrios), true);
+
+  // Brand-new P3 -> do NOT alert
+  assert.equal(CFG.shouldAlertCard('sf:500000000000097', 'P3', known, alertPrios), false);
+
+  // Same ID dragged between columns / re-rendered -> do NOT alert
+  assert.equal(CFG.shouldAlertCard('sf:500000000000001', 'P1', known, alertPrios), false);
+  assert.equal(CFG.shouldAlertCard('sf:500000000000002', 'P2', known, alertPrios), false);
+
+  // Escalations (P3 -> P2, P3 -> P1, P2 -> P1) -> alert!
+  assert.equal(CFG.shouldAlertCard('sf:500000000000003', 'P2', known, alertPrios), true);
+  assert.equal(CFG.shouldAlertCard('sf:500000000000003', 'P1', known, alertPrios), true);
+  assert.equal(CFG.shouldAlertCard('sf:500000000000002', 'P1', known, alertPrios), true);
+
+  // Downgrade (P1 -> P2) -> do NOT alert
+  assert.equal(CFG.shouldAlertCard('sf:500000000000001', 'P2', known, alertPrios), false);
+});
+
+test('packaging script generates clean browser-specific Chrome and Firefox manifests', () => {
+  execFileSync(process.execPath, [path.join(ROOT, 'scripts/package.mjs')], { cwd: ROOT });
+
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/chrome/manifest.json'), 'utf8'));
+  const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
+
+  // Chrome manifest assertions
+  assert.equal(chromeManifest.version, base.version);
+  assert.equal(chromeManifest.background.service_worker, 'background.js');
+  assert.equal(chromeManifest.background.scripts, undefined);
+  assert.equal(chromeManifest.browser_specific_settings, undefined);
+  assert.ok(chromeManifest.permissions.includes('offscreen'));
+  assert.ok(chromeManifest.permissions.includes('storage'));
+  assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-chrome-v${base.version}.zip`)));
+
+  // Firefox manifest assertions
+  assert.equal(firefoxManifest.version, base.version);
+  assert.deepEqual(firefoxManifest.background.scripts, ['shared/audio.js', 'background.js']);
+  assert.equal(firefoxManifest.background.service_worker, undefined);
+  assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
+  assert.equal(firefoxManifest.permissions.includes('offscreen'), false);
+  assert.ok(firefoxManifest.permissions.includes('storage'));
+  assert.equal(fs.existsSync(path.join(ROOT, 'dist/firefox/offscreen.html')), false);
+  assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-firefox-v${base.version}.xpi`)));
+});

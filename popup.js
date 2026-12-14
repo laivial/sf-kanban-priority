@@ -492,35 +492,63 @@
       saveSettings({ ...settings, debug: e.target.checked });
     });
 
-    // Export / Import / Reset
+    // Copy / Paste / Download / Reset (works in both Chrome & Firefox popups without losing focus)
+    $('copyJsonBtn').addEventListener('click', async () => {
+      const json = JSON.stringify(settings, null, 2);
+      try {
+        await navigator.clipboard.writeText(json);
+        showToast('Copied config JSON to clipboard');
+      } catch (_) {
+        // Fallback if clipboard API is unavailable
+        const drawer = $('importDrawer');
+        const area = $('importJsonText');
+        drawer.classList.remove('hidden');
+        area.value = json;
+        area.select();
+        showToast('Config shown below — press Ctrl/Cmd+C');
+      }
+    });
+
+    $('toggleImportBtn').addEventListener('click', () => {
+      const drawer = $('importDrawer');
+      drawer.classList.toggle('hidden');
+      if (!drawer.classList.contains('hidden')) {
+        $('importJsonText').value = '';
+        $('importJsonText').focus();
+      }
+    });
+
+    $('cancelImportBtn').addEventListener('click', () => {
+      $('importDrawer').classList.add('hidden');
+    });
+
+    $('applyImportBtn').addEventListener('click', () => {
+      const raw = $('importJsonText').value.trim();
+      if (!raw) {
+        showToast('Paste JSON config first');
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        saveSettings(CFG.mergeSettings(parsed));
+        $('importDrawer').classList.add('hidden');
+        showToast('Applied team config');
+      } catch (_) {
+        showToast('Invalid JSON config');
+      }
+    });
+
     $('exportBtn').addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = 'sf-kanban-priority-config.json';
+      document.body.appendChild(a);
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast('Exported config JSON');
-    });
-
-    $('importBtn').addEventListener('click', () => $('importFile').click());
-
-    $('importFile').addEventListener('change', (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(String(reader.result));
-          saveSettings(CFG.mergeSettings(parsed));
-          showToast('Imported team config');
-        } catch (_) {
-          showToast('Invalid JSON config file');
-        }
-        e.target.value = '';
-      };
-      reader.readAsText(file);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast('Saved config JSON');
     });
 
     window.addEventListener('pagehide', flushPersist);

@@ -156,6 +156,10 @@ test('packaging script generates clean browser-specific Chrome and Firefox manif
   assert.deepEqual(firefoxManifest.background.scripts, ['shared/audio.js', 'background.js']);
   assert.equal(firefoxManifest.background.service_worker, undefined);
   assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
+  assert.equal(firefoxManifest.browser_specific_settings?.gecko?.strict_min_version, '140.0');
+  assert.deepEqual(firefoxManifest.browser_specific_settings?.gecko?.data_collection_permissions, {
+    required: ['none'],
+  });
   assert.equal(firefoxManifest.permissions.includes('offscreen'), false);
   assert.ok(firefoxManifest.permissions.includes('storage'));
   assert.equal(fs.existsSync(path.join(ROOT, 'dist/firefox/offscreen.html')), false);

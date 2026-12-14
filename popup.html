@@ -173,11 +173,18 @@
       <div class="group">
         <div class="group-label">Share Team Config</div>
         <div class="btn-row">
-          <button type="button" class="btn secondary" id="exportBtn">Export JSON</button>
-          <button type="button" class="btn secondary" id="importBtn">Import JSON</button>
+          <button type="button" class="btn secondary" id="copyJsonBtn">Copy JSON</button>
+          <button type="button" class="btn secondary" id="toggleImportBtn">Paste JSON</button>
+          <button type="button" class="btn secondary" id="exportBtn" title="Download as .json file">Save</button>
           <button type="button" class="btn danger-ghost" id="resetBtn">Reset</button>
         </div>
-        <input type="file" id="importFile" accept="application/json,.json" class="hidden" />
+        <div class="import-drawer hidden" id="importDrawer">
+          <textarea id="importJsonText" class="json-area" rows="4" placeholder="Paste exported team config JSON here..."></textarea>
+          <div class="import-actions">
+            <button type="button" class="btn secondary" id="cancelImportBtn">Cancel</button>
+            <button type="button" class="btn primary" id="applyImportBtn">Apply Config</button>
+          </div>
+        </div>
       </div>
     </section>
   </main>

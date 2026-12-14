@@ -39,13 +39,13 @@ Each card gets a left accent bar (`inset box-shadow`) and a `color-mix()` tinted
 2. Open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked**, and select the folder.
 3. Refresh your Salesforce tab.
 
-### Firefox (113+)
+### Firefox (140+)
 
 1. Build the Firefox package:
    ```bash
    node scripts/package.mjs
    ```
-   This outputs `dist/sf-kanban-priority-firefox-v*.xpi` (with `browser_specific_settings.gecko` configured and Chrome-only keys stripped).
+   This outputs `dist/sf-kanban-priority-firefox-v*.xpi` (with `browser_specific_settings.gecko`, `data_collection_permissions: { required: ["none"] }`, and Chrome-only keys stripped).
 2. **Temporary testing**: Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `dist/firefox/manifest.json`.
 3. **Permanent team install**: Submit the `.xpi` to Mozilla Add-ons (AMO) as an **Unlisted / Self-Distributed** add-on to obtain a signed `.xpi` that teammates can drag directly into Firefox.
 

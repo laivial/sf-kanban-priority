@@ -16,10 +16,14 @@
   const memoryTabState = new Map();
   let creatingOffscreen = null;
 
+  function safeAsync(maybePromise) {
+    Promise.resolve(maybePromise).catch(() => {});
+  }
+
   function setTabState(tabId, payload) {
     memoryTabState.set(tabId, payload);
     if (chrome.storage && chrome.storage.session) {
-      chrome.storage.session.set({ [TAB_STATE_PREFIX + tabId]: payload }).catch(() => {});
+      safeAsync(chrome.storage.session.set({ [TAB_STATE_PREFIX + tabId]: payload }));
     }
   }
 
@@ -28,7 +32,7 @@
     if (chrome.storage && chrome.storage.session) {
       try {
         const res = await chrome.storage.session.get(TAB_STATE_PREFIX + tabId);
-        return res[TAB_STATE_PREFIX + tabId] || null;
+        return (res && res[TAB_STATE_PREFIX + tabId]) || null;
       } catch (_) {
         return null;
       }
@@ -39,7 +43,7 @@
   function clearTabState(tabId) {
     memoryTabState.delete(tabId);
     if (chrome.storage && chrome.storage.session) {
-      chrome.storage.session.remove(TAB_STATE_PREFIX + tabId).catch(() => {});
+      safeAsync(chrome.storage.session.remove(TAB_STATE_PREFIX + tabId));
     }
   }
 
@@ -47,7 +51,7 @@
     if (typeof tabId !== 'number' || !chrome.action) return;
 
     if (!enabled || !counts) {
-      chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+      safeAsync(chrome.action.setBadgeText({ tabId, text: '' }));
       return;
     }
 
@@ -74,10 +78,10 @@
       bgColor = p1 > 0 ? '#b91c1c' : '#ea580c';
     }
 
-    chrome.action.setBadgeText({ tabId, text }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ tabId, color: bgColor }).catch(() => {});
+    safeAsync(chrome.action.setBadgeText({ tabId, text }));
+    safeAsync(chrome.action.setBadgeBackgroundColor({ tabId, color: bgColor }));
     if (typeof chrome.action.setBadgeTextColor === 'function') {
-      chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' }).catch(() => {});
+      safeAsync(chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' }));
     }
   }
 

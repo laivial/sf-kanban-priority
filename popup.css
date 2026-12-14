@@ -317,6 +317,11 @@ body {
   border-radius: 5px;
 }
 
+.color-swatch::-moz-color-swatch {
+  border: 1px solid rgba(15, 23, 42, 0.2);
+  border-radius: 5px;
+}
+
 /* Sliders */
 .range-row {
   display: flex;
@@ -494,13 +499,48 @@ input[type="range"] {
   background: var(--surface-hover);
 }
 
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.btn.primary:hover {
+  opacity: 0.92;
+}
+
 .btn.danger-ghost {
   color: var(--danger);
 }
 
 .btn-row {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr auto auto;
+  gap: 6px;
+}
+
+.import-drawer {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.json-area {
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.import-actions {
+  display: flex;
+  justify-content: flex-end;
   gap: 6px;
 }
 

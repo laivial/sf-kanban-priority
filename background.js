@@ -13,9 +13,11 @@
 
   const EXT = typeof globalThis.browser !== 'undefined' ? globalThis.browser : globalThis.chrome;
   const OFFSCREEN_PATH = 'offscreen.html';
+  const OFFSCREEN_IDLE_CLOSE_MS = 15000;
   const TAB_STATE_PREFIX = 'sfprioTab_';
   const memoryTabState = new Map();
   let creatingOffscreen = null;
+  let offscreenCloseTimer = null;
 
   function safeAsync(maybePromise) {
     Promise.resolve(maybePromise).catch(() => {});
@@ -122,9 +124,23 @@
     }
   }
 
+  function scheduleOffscreenClose() {
+    if (offscreenCloseTimer) clearTimeout(offscreenCloseTimer);
+    offscreenCloseTimer = setTimeout(() => {
+      offscreenCloseTimer = null;
+      if (EXT && EXT.offscreen && typeof EXT.offscreen.closeDocument === 'function') {
+        safeAsync(EXT.offscreen.closeDocument());
+      }
+    }, OFFSCREEN_IDLE_CLOSE_MS);
+  }
+
   async function playSoundInBackground(sound, volume, priority) {
     // Path 1: Chrome MV3 offscreen document
     if (EXT && EXT.offscreen) {
+      if (offscreenCloseTimer) {
+        clearTimeout(offscreenCloseTimer);
+        offscreenCloseTimer = null;
+      }
       const ready = await ensureOffscreenDocument();
       if (ready) {
         try {
@@ -135,8 +151,10 @@
             volume,
             priority,
           });
+          scheduleOffscreenClose();
           if (res && res.played) return true;
         } catch (_) {
+          scheduleOffscreenClose();
           // Fall through
         }
       }

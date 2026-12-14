@@ -7,6 +7,7 @@
   'use strict';
 
   let sharedCtx = null;
+  let suspendTimer = null;
 
   function getAudioContext() {
     const Ctor = globalScope.AudioContext || globalScope.webkitAudioContext;
@@ -15,6 +16,16 @@
       sharedCtx = new Ctor();
     }
     return sharedCtx;
+  }
+
+  function scheduleSuspend(delayMs = 2000) {
+    if (suspendTimer) clearTimeout(suspendTimer);
+    suspendTimer = setTimeout(() => {
+      suspendTimer = null;
+      if (sharedCtx && sharedCtx.state === 'running' && typeof sharedCtx.suspend === 'function') {
+        sharedCtx.suspend().catch(() => {});
+      }
+    }, delayMs);
   }
 
   function scheduleNote(ctx, master, { freq, start, dur, type = 'sine', gain = 0.45, harmonic = 0 }) {
@@ -50,6 +61,11 @@
   async function playAlertSound(soundId = 'chime', volume = 0.7, priority = 'P1') {
     const ctx = getAudioContext();
     if (!ctx) return false;
+
+    if (suspendTimer) {
+      clearTimeout(suspendTimer);
+      suspendTimer = null;
+    }
 
     try {
       if (ctx.state === 'suspended') {
@@ -118,6 +134,8 @@
         }
       }
 
+      // Suspend OS audio thread once chime playback finishes to save laptop battery.
+      scheduleSuspend(2000);
       return true;
     } catch (_) {
       return false;
@@ -128,7 +146,9 @@
     const ctx = getAudioContext();
     if (!ctx) return;
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+      ctx.resume()
+        .then(() => scheduleSuspend(400))
+        .catch(() => {});
     }
   }
 

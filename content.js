@@ -52,13 +52,22 @@
     maxClimb: 15,
     minScanGapMs: 400,
     rescanMs: 2000,
+    safetySweepMs: 25000,
     hiddenRescanMs: 5000,
     baselineSettleMs: 2500,
     emptyBaselineMs: 3500,
     sessionTtlMs: 10 * 60 * 1000,
+    sessionRefreshMs: 3 * 60 * 1000,
     soundCooldownMs: 2500,
     pulsePeriodMs: 1500,
+    pulseFrameIntervalMs: 42, // ~24fps breathing animation cap (saves GPU on 60–120Hz displays)
   };
+
+  // Non-visual subtrees pruned in C++ via NodeFilter.FILTER_REJECT during TreeWalker scans.
+  const SKIP_WALK_TAGS = new Set([
+    'HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE',
+    'SVG', 'svg', 'IFRAME', 'CANVAS', 'AUDIO', 'VIDEO', 'LINK', 'META', 'TITLE',
+  ]);
 
   // -------------------------------------------------------------------- state
   let settings = CFG.mergeSettings(null);
@@ -74,25 +83,39 @@
   const hoveredCards = new WeakSet();
   const hoverWired = new WeakSet();
   const observedRoots = new WeakSet();
+  let observedStyleTargets = new WeakSet();
   const resolved = new WeakMap(); // token element -> card element
   const rejected = new WeakMap(); // token element -> domRevision when rejected
+  const cardMetaCache = new WeakMap(); // card -> { cardId, keywordColor, domRev, kwSig }
+
+  let compiledKeywords = [];
+  let keywordsSig = '';
 
   // Incoming ticket tracking & pulse animation state
   let currentBoardKey = '';
   let baselineReady = false;
   let baselineTimer = null;
   let knownCardPriorities = new Map(); // cardId -> priorityKey
+  let baselineDirty = false;
+  let lastSessionSaveAt = 0;
   let lastSoundAt = 0;
 
-  // card element -> { cardId, key, elapsedVisibleMs, durationMs, lastFrameAt, dismiss }
+  // card element -> { cardId, key, elapsedVisibleMs, durationMs, lastFrameAt, reducedMotion, dismiss }
   const activePulses = new Map();
   // cardId -> { elapsedVisibleMs, durationMs } (preserves pulse if SF replaces DOM node)
   const pendingPulseById = new Map();
   const pulsingTargets = new Set();
+  const offscreenPulsingCards = new WeakSet();
+  let pulseIntersectionObserver = null;
   let pulseRafId = null;
+  let lastPulsePaintAt = 0;
+  let reducedMotionTimer = null;
 
   let domRevision = 1;
+  let dirty = true;
   let lastScan = 0;
+  let lastFullScanAt = 0;
+  let lastScannedUrl = '';
   let lastHiddenScan = 0;
   let scanTimer = null;
   let lastSignature = '';
@@ -150,12 +173,32 @@
   }
 
   // ------------------------------------------------------- DOM token walking
+  function acceptWalkNode(node) {
+    if (node.nodeType === Node.ELEMENT_NODE && SKIP_WALK_TAGS.has(node.tagName)) {
+      return NodeFilter.FILTER_REJECT;
+    }
+    return NodeFilter.FILTER_ACCEPT;
+  }
+
   function collect(root, tokens, shadowRoots) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    if (!root) return;
+    const walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      acceptWalkNode
+    );
     for (let n = walker.currentNode; n; n = walker.nextNode()) {
       if (n.nodeType === Node.TEXT_NODE) {
         const v = n.nodeValue;
-        if (!v || v.length > 64 || !n.parentElement) continue;
+        if (!v) continue;
+        const len = v.length;
+        if (len < 2 || len > 64 || !n.parentElement) continue;
+        // Fast zero-allocation prefilter: token must start with P/p/R/r after optional whitespace.
+        let i = 0;
+        while (i < len && v.charCodeAt(i) <= 32) i++;
+        if (i >= len) continue;
+        const c = v.charCodeAt(i);
+        if (c !== 80 && c !== 112 && c !== 82 && c !== 114) continue;
         const m = CFG.TOKEN_REGEX.exec(v.trim());
         if (m) tokens.push({ el: n.parentElement, key: m[1].toUpperCase() });
       } else if (n.shadowRoot) {
@@ -301,16 +344,41 @@
     return norm ? `txt:${norm}` : null;
   }
 
-  function matchKeywordColor(card) {
-    const activeKeywords = (settings.keywords || []).filter((k) => k.enabled && k.word);
-    if (activeKeywords.length === 0) return null;
-    const fullText = collectText(card).join(' ');
-    for (const kw of activeKeywords) {
+  function compileKeywords() {
+    const enabled = (settings.keywords || []).filter((k) => k.enabled && k.word);
+    compiledKeywords = enabled.map((kw) => {
       const escaped = kw.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`\\b${escaped}\\b`, 'i');
-      if (re.test(fullText)) return kw.color;
+      return { re: new RegExp(`\\b${escaped}\\b`, 'i'), color: kw.color };
+    });
+    keywordsSig = enabled.map((kw) => `${kw.word}:${kw.color}`).join('|');
+  }
+
+  function matchKeywordColor(card) {
+    if (compiledKeywords.length === 0) return null;
+    const fullText = collectText(card).join(' ');
+    for (const kw of compiledKeywords) {
+      if (kw.re.test(fullText)) return kw.color;
     }
     return null;
+  }
+
+  function getCardMeta(card) {
+    const cached = cardMetaCache.get(card);
+    if (cached && cached.domRev === domRevision && cached.kwSig === keywordsSig) {
+      return cached;
+    }
+    // Salesforce sf: record IDs on an existing DOM card are immutable; reuse without re-querying links.
+    const cardId = (cached && cached.cardId && cached.cardId.startsWith('sf:'))
+      ? cached.cardId
+      : extractCardId(card);
+    const keywordColor = compiledKeywords.length === 0
+      ? null
+      : (cached && cached.domRev === domRevision && cached.kwSig === keywordsSig
+        ? cached.keywordColor
+        : matchKeywordColor(card));
+    const entry = { cardId, keywordColor, domRev: domRevision, kwSig: keywordsSig };
+    cardMetaCache.set(card, entry);
+    return entry;
   }
 
   // --------------------------------------------------------------- paint logic
@@ -417,7 +485,7 @@
       if (s && !activePulses.has(card)) {
         const styled = buildStyles(s, { hovered: true });
         s.target.style.setProperty('background-color', styled.bg, 'important');
-        mo.takeRecords();
+        targetStyleMo.takeRecords();
       }
     }, { passive: true });
     card.addEventListener('mouseleave', () => {
@@ -426,7 +494,7 @@
       if (s && !activePulses.has(card)) {
         const styled = buildStyles(s, { hovered: false });
         s.target.style.setProperty('background-color', styled.bg, 'important');
-        mo.takeRecords();
+        targetStyleMo.takeRecords();
       }
     }, { passive: true });
   }
@@ -467,6 +535,7 @@
     card.dataset.sfprio = s.key;
     state.set(card, s);
     painted.add(card);
+    observePaintTarget(s.target);
     applyFocusState(card, s);
   }
 
@@ -500,8 +569,10 @@
   }
 
   function unpaintAll() {
+    const hadPainted = painted.size > 0;
     for (const card of [...painted]) unpaint(card);
     pendingPulseById.clear();
+    if (hadPainted) rebuildTargetStyleObserver();
   }
 
   // ----------------------------------------- incoming alerts & pulse animation
@@ -529,6 +600,8 @@
       if (!boardKey || map.size === 0) return;
       const entries = [...map.entries()].slice(-400);
       sessionStorage.setItem(sessionKeyFor(boardKey), JSON.stringify({ ts: Date.now(), entries }));
+      baselineDirty = false;
+      lastSessionSaveAt = Date.now();
     } catch (_) {
       // sessionStorage full or blocked
     }
@@ -536,6 +609,8 @@
 
   function resetBoardBaseline(boardKey) {
     currentBoardKey = boardKey;
+    baselineDirty = false;
+    lastSessionSaveAt = 0;
     if (baselineTimer) {
       clearTimeout(baselineTimer);
       baselineTimer = null;
@@ -609,6 +684,53 @@
     }
   }
 
+  function prefersReducedMotion() {
+    return typeof globalThis.matchMedia === 'function' &&
+      globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function ensurePulseIntersectionObserver() {
+    if (pulseIntersectionObserver || typeof IntersectionObserver === 'undefined') return;
+    pulseIntersectionObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          offscreenPulsingCards.delete(entry.target);
+        } else {
+          offscreenPulsingCards.add(entry.target);
+        }
+      }
+    }, { threshold: 0 });
+  }
+
+  function ensureReducedMotionTimer() {
+    if (reducedMotionTimer !== null) return;
+    reducedMotionTimer = setInterval(() => {
+      if (document.hidden) return;
+      const finished = [];
+      let hasReduced = false;
+      for (const [card, entry] of activePulses.entries()) {
+        if (!entry.reducedMotion) continue;
+        hasReduced = true;
+        entry.elapsedVisibleMs += 1000;
+        if (entry.cardId) {
+          pendingPulseById.set(entry.cardId, {
+            elapsedVisibleMs: entry.elapsedVisibleMs,
+            durationMs: entry.durationMs,
+          });
+        }
+        if (entry.durationMs > 0 && entry.elapsedVisibleMs >= entry.durationMs) {
+          finished.push(card);
+        }
+      }
+      for (const card of finished) stopPulse(card, true);
+      if (finished.length > 0) reportCounts(lastKnownCounts, lastBoardActive, true);
+      if (!hasReduced && reducedMotionTimer !== null) {
+        clearInterval(reducedMotionTimer);
+        reducedMotionTimer = null;
+      }
+    }, 1000);
+  }
+
   function startPulse(card, overrideDurationSec, existingElapsedMs = 0) {
     const s = state.get(card);
     if (!s || !s.target || !s.target.isConnected) return;
@@ -619,6 +741,7 @@
       ? overrideDurationSec
       : settings.alerts.pulseDurationSec;
     const durationMs = sec > 0 ? sec * 1000 : 0; // 0 = until clicked
+    const reduced = prefersReducedMotion();
 
     const dismiss = () => {
       stopPulse(card, true);
@@ -632,6 +755,7 @@
       elapsedVisibleMs: existingElapsedMs,
       durationMs,
       lastFrameAt: null,
+      reducedMotion: reduced,
       dismiss,
     });
     if (s.cardId) {
@@ -641,6 +765,19 @@
     card.dataset.sfprioAlert = '1';
     applyFocusState(card, s); // ensure pulsing alert card is never dimmed
 
+    if (reduced) {
+      // Static high-visibility highlight ring without continuous animation frames.
+      const staticTint = Math.min(48, settings.tintPercent + 16);
+      const styled = buildStyles(s, { tintOverride: staticTint, glowStrength: 0.85 });
+      s.target.style.setProperty('background-color', styled.bg, 'important');
+      s.target.style.setProperty('box-shadow', styled.shadow, 'important');
+      targetStyleMo.takeRecords();
+      if (durationMs > 0) ensureReducedMotionTimer();
+      return;
+    }
+
+    ensurePulseIntersectionObserver();
+    if (pulseIntersectionObserver) pulseIntersectionObserver.observe(card);
     ensurePulseLoop();
   }
 
@@ -649,6 +786,8 @@
     if (!entry) return;
 
     card.removeEventListener('click', entry.dismiss, { capture: true });
+    if (pulseIntersectionObserver) pulseIntersectionObserver.unobserve(card);
+    offscreenPulsingCards.delete(card);
     activePulses.delete(card);
     if (clearPending && entry.cardId) pendingPulseById.delete(entry.cardId);
     delete card.dataset.sfprioAlert;
@@ -661,13 +800,19 @@
         s.target.style.setProperty('background-color', styled.bg, 'important');
         s.target.style.setProperty('box-shadow', styled.shadow, 'important');
         applyFocusState(card, s);
-        mo.takeRecords();
+        targetStyleMo.takeRecords();
       }
     }
 
-    if (activePulses.size === 0 && pulseRafId !== null) {
-      cancelAnimationFrame(pulseRafId);
-      pulseRafId = null;
+    if (activePulses.size === 0) {
+      if (pulseRafId !== null) {
+        cancelAnimationFrame(pulseRafId);
+        pulseRafId = null;
+      }
+      if (reducedMotionTimer !== null) {
+        clearInterval(reducedMotionTimer);
+        reducedMotionTimer = null;
+      }
     }
   }
 
@@ -681,6 +826,12 @@
 
   function ensurePulseLoop() {
     if (pulseRafId !== null || activePulses.size === 0 || document.hidden) return;
+    let hasAnimated = false;
+    for (const entry of activePulses.values()) {
+      if (!entry.reducedMotion) { hasAnimated = true; break; }
+    }
+    if (!hasAnimated) return;
+    lastPulsePaintAt = 0;
     pulseRafId = requestAnimationFrame(stepPulses);
   }
 
@@ -691,19 +842,27 @@
       return;
     }
 
+    const shouldPaint = (now - lastPulsePaintAt) >= SCAN_CONFIG.pulseFrameIntervalMs;
+    if (shouldPaint) lastPulsePaintAt = now;
+
     const finished = [];
     const baseTint = settings.tintPercent;
     const minTint = Math.max(4, Math.round(baseTint * 0.25));
     const maxTint = Math.min(62, Math.max(baseTint + 32, 48));
+    let hasAnimated = false;
 
     for (const [card, entry] of activePulses.entries()) {
+      if (entry.reducedMotion) continue;
       const s = state.get(card);
       if (!s || !card.isConnected || !s.target.isConnected) {
         activePulses.delete(card);
+        if (pulseIntersectionObserver) pulseIntersectionObserver.unobserve(card);
+        offscreenPulsingCards.delete(card);
         if (s && s.target) pulsingTargets.delete(s.target);
         continue;
       }
 
+      hasAnimated = true;
       if (entry.lastFrameAt !== null) {
         const dt = Math.min(120, Math.max(0, now - entry.lastFrameAt));
         entry.elapsedVisibleMs += dt;
@@ -722,7 +881,9 @@
         continue;
       }
 
-      // Smooth fade-in / fade-out sine wave (0 -> 1 -> 0 every pulsePeriodMs)
+      // Cap repaints to ~24fps and skip cards currently scrolled out of the viewport.
+      if (!shouldPaint || offscreenPulsingCards.has(card)) continue;
+
       const phase = (entry.elapsedVisibleMs / SCAN_CONFIG.pulsePeriodMs) * Math.PI * 2;
       const wave = 0.5 - 0.5 * Math.cos(phase);
       const tintNow = minTint + (maxTint - minTint) * wave;
@@ -732,6 +893,8 @@
       s.target.style.setProperty('box-shadow', styled.shadow, 'important');
     }
 
+    if (shouldPaint) targetStyleMo.takeRecords();
+
     for (const card of finished) {
       stopPulse(card, true);
     }
@@ -739,7 +902,7 @@
       reportCounts(lastKnownCounts, lastBoardActive, true);
     }
 
-    if (activePulses.size > 0 && !document.hidden) {
+    if (hasAnimated && activePulses.size > 0 && !document.hidden) {
       pulseRafId = requestAnimationFrame(stepPulses);
     }
   }
@@ -793,7 +956,10 @@
       lastHiddenScan = now;
     }
 
-    lastScan = performance.now();
+    const now = performance.now();
+    lastScan = now;
+    lastFullScanAt = now;
+    dirty = false;
 
     if (!settings.enabled) {
       unpaintAll();
@@ -802,21 +968,23 @@
     }
 
     const pageMode = getPageMode();
+    const boardKey = `${location.pathname}${location.search}`;
+    lastScannedUrl = boardKey;
+
     if (pageMode === 'none') {
       unpaintAll();
       reportCounts({}, false);
       return;
     }
 
-    const boardKey = `${location.pathname}${location.search}`;
     if (!currentBoardKey || (pageMode === 'primary' && boardKey !== currentBoardKey)) {
       resetBoardBaseline(boardKey);
     }
 
-    // 1. Collect priority tokens across light DOM & open shadow roots.
+    // 1. Collect priority tokens across light DOM (body only) & open shadow roots.
     const tokens = [];
     const shadowRoots = [];
-    collect(document.documentElement, tokens, shadowRoots);
+    collect(document.body || document.documentElement, tokens, shadowRoots);
     for (const sr of shadowRoots) observe(sr);
 
     const countsByAncestor = countTokensPerAncestor(tokens);
@@ -847,8 +1015,7 @@
       seen.add(card);
 
       priorityCounts[t.key] = (priorityCounts[t.key] || 0) + 1;
-      const cardId = extractCardId(card);
-      const keywordColor = matchKeywordColor(card);
+      const { cardId, keywordColor } = getCardMeta(card);
       seenCardsMeta.push({ card, key: t.key, cardId });
 
       const prev = state.get(card);
@@ -868,14 +1035,17 @@
     }
 
     // 3. Batched unpaint writes for cards needing re-measurement (prevents layout thrash).
+    let unpaintedAny = false;
     for (const w of work) {
       if (w.prev) {
         if (w.prev.target.isConnected && stillApplied(w.prev)) {
           unpaint(w.card, true);
+          unpaintedAny = true;
         } else {
           stopPulse(w.card, false, false);
           state.delete(w.card);
           painted.delete(w.card);
+          unpaintedAny = true;
         }
       }
     }
@@ -888,17 +1058,24 @@
 
     // Clean up cards that disappeared from the board (keep pending pulse briefly in case SF remounts).
     for (const card of [...painted]) {
-      if (!seen.has(card)) unpaint(card, true);
+      if (!seen.has(card)) {
+        unpaint(card, true);
+        unpaintedAny = true;
+      }
     }
+    if (unpaintedAny) rebuildTargetStyleObserver();
 
-    // Discard mutation records generated by our own inline style writes so we don't trigger a no-op rescan.
-    mo.takeRecords();
+    // Discard style mutation records generated by our own inline style writes.
+    targetStyleMo.takeRecords();
 
     // 6. Incoming ticket monitoring (new P1/P2 arrivals & escalations).
     if (seenCardsMeta.length > 0) {
       if (!baselineReady) {
         for (const item of seenCardsMeta) {
-          if (item.cardId) knownCardPriorities.set(item.cardId, item.key);
+          if (item.cardId && knownCardPriorities.get(item.cardId) !== item.key) {
+            knownCardPriorities.set(item.cardId, item.key);
+            baselineDirty = true;
+          }
         }
         markCardsSeenDuringBaseline();
       } else {
@@ -919,10 +1096,15 @@
           ) {
             newlyAlerted.push(item);
           }
-          knownCardPriorities.set(item.cardId, item.key);
+          if (knownCardPriorities.get(item.cardId) !== item.key) {
+            knownCardPriorities.set(item.cardId, item.key);
+            baselineDirty = true;
+          }
         }
 
-        saveSessionBaseline(currentBoardKey, knownCardPriorities);
+        if (baselineDirty || (Date.now() - lastSessionSaveAt >= SCAN_CONFIG.sessionRefreshMs)) {
+          saveSessionBaseline(currentBoardKey, knownCardPriorities);
+        }
 
         if (newlyAlerted.length > 0) {
           log('incoming/escalated alert cards:', newlyAlerted.map((a) => `${a.key}(${a.cardId})`));
@@ -959,38 +1141,85 @@
   }
 
   // ----------------------------------------------------------------- observe
-  const mo = new MutationObserver((records) => {
-    let relevant = false;
-    let structural = false;
+  // Structural observer only (no document-wide style attribute noise from tooltips/scrollbars).
+  const mo = new MutationObserver(() => {
+    domRevision++;
+    dirty = true;
+    schedule();
+  });
+
+  // Dedicated style observer attached ONLY to currently painted card targets.
+  const targetStyleMo = new MutationObserver((records) => {
     for (const r of records) {
-      if (r.type === 'attributes' && r.attributeName === 'style' && pulsingTargets.has(r.target)) {
-        continue;
-      }
-      relevant = true;
-      if (r.type === 'childList' || r.type === 'characterData') {
-        structural = true;
-      }
+      if (pulsingTargets.has(r.target)) continue;
+      dirty = true;
+      schedule();
+      return;
     }
-    if (structural) domRevision++;
-    if (relevant) schedule();
   });
 
   function observe(root) {
-    if (observedRoots.has(root)) return;
+    if (!root || observedRoots.has(root)) return;
     observedRoots.add(root);
     mo.observe(root, {
       childList: true,
       subtree: true,
       characterData: true,
-      attributes: true,
-      attributeFilter: ['style'],
     });
+  }
+
+  function observePaintTarget(target) {
+    if (!target || observedStyleTargets.has(target)) return;
+    observedStyleTargets.add(target);
+    targetStyleMo.observe(target, { attributes: true, attributeFilter: ['style'] });
+  }
+
+  function rebuildTargetStyleObserver() {
+    targetStyleMo.disconnect();
+    observedStyleTargets = new WeakSet();
+    for (const card of painted) {
+      const s = state.get(card);
+      if (s && s.target && s.target.isConnected) {
+        observePaintTarget(s.target);
+      }
+    }
+  }
+
+  // Lightweight 2s heartbeat: skips full DOM scans when idle; checks URL + painted integrity in <0.1ms.
+  function heartbeat() {
+    if (!settings.enabled) return;
+    if (document.hidden && !settings.alerts.enabled) return;
+
+    const urlNow = `${location.pathname}${location.search}`;
+    if (urlNow !== lastScannedUrl) {
+      dirty = true;
+      schedule(50);
+      return;
+    }
+
+    for (const card of painted) {
+      const s = state.get(card);
+      if (!card.isConnected || !s || !s.target.isConnected || !stillApplied(s)) {
+        dirty = true;
+        schedule(50);
+        return;
+      }
+    }
+
+    const sweepGap = document.hidden
+      ? Math.max(SCAN_CONFIG.hiddenRescanMs, 15000)
+      : SCAN_CONFIG.safetySweepMs;
+    if (dirty || (performance.now() - lastFullScanAt) >= sweepGap) {
+      dirty = true;
+      schedule();
+    }
   }
 
   // ------------------------------------------------ storage & runtime wiring
   function applyNewSettings(raw) {
     const prevSelector = settings.customCardSelector;
     settings = CFG.mergeSettings(raw);
+    compileKeywords();
 
     if (prevSelector !== settings.customCardSelector) {
       domRevision++;
@@ -998,6 +1227,7 @@
     if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.pulseEnabled) {
       dismissAllPulses();
     }
+    dirty = true;
     schedule(50);
   }
 
@@ -1005,6 +1235,8 @@
     const { areaName } = CFG.getStorageBackend();
     CFG.storageGet(CFG.STORAGE_KEY).then((saved) => {
       if (saved) settings = CFG.mergeSettings(saved);
+      compileKeywords();
+      dirty = true;
       schedule(50);
     });
 
@@ -1076,15 +1308,17 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       ensurePulseLoop();
+      dirty = true;
       schedule(50);
     }
   });
 
-  window.addEventListener('popstate', () => schedule(100));
-  window.addEventListener('hashchange', () => schedule(100));
+  window.addEventListener('popstate', () => { dirty = true; schedule(100); });
+  window.addEventListener('hashchange', () => { dirty = true; schedule(100); });
 
-  observe(document.documentElement);
-  setInterval(() => schedule(), SCAN_CONFIG.rescanMs);
+  compileKeywords();
+  observe(document.body || document.documentElement);
+  setInterval(heartbeat, SCAN_CONFIG.rescanMs);
   loadSettings();
   log('loaded', location.href);
 })();

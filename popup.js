@@ -6,6 +6,8 @@
 
   const CFG = globalThis.SFPRIO_CONFIG;
   const AUDIO = globalThis.SFPRIO_AUDIO;
+  const EXT = CFG.getExtApi();
+  const USE_PROMISE_API = typeof globalThis.browser !== 'undefined' && EXT === globalThis.browser;
 
   let settings = CFG.mergeSettings(null);
   let activeTabId = null;
@@ -32,11 +34,7 @@
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    if (chrome.storage && chrome.storage.sync) {
-      chrome.storage.sync.set({ [CFG.STORAGE_KEY]: settings }, () => {
-        void chrome.runtime.lastError;
-      });
-    }
+    CFG.storageSet(CFG.STORAGE_KEY, settings);
   }
 
   function saveSettings(next, { debounceMs = 0, skipRender = false } = {}) {
@@ -54,45 +52,92 @@
     if (!skipRender) render();
   }
 
-  function queryActiveTab() {
+  function sendTabMessage(tabId, payload) {
+    if (!EXT || !EXT.tabs || typeof EXT.tabs.sendMessage !== 'function') return Promise.resolve(null);
     return new Promise((resolve) => {
-      if (!chrome.tabs || !chrome.tabs.query) return resolve(null);
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        if (chrome.runtime.lastError || !tabs || !tabs.length) return resolve(null);
-        resolve(tabs[0].id);
-      });
+      try {
+        if (USE_PROMISE_API) {
+          Promise.resolve(EXT.tabs.sendMessage(tabId, payload))
+            .then(resolve)
+            .catch(() => resolve(null));
+          return;
+        }
+        EXT.tabs.sendMessage(tabId, payload, (res) => {
+          if (EXT.runtime && EXT.runtime.lastError) return resolve(null);
+          resolve(res || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
     });
   }
 
-  function refreshLiveBoard() {
+  function sendRuntimeMessage(payload) {
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        if (USE_PROMISE_API) {
+          Promise.resolve(EXT.runtime.sendMessage(payload))
+            .then(resolve)
+            .catch(() => resolve(null));
+          return;
+        }
+        EXT.runtime.sendMessage(payload, (res) => {
+          if (EXT.runtime && EXT.runtime.lastError) return resolve(null);
+          resolve(res || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function queryActiveTab() {
+    if (!EXT || !EXT.tabs || typeof EXT.tabs.query !== 'function') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        if (USE_PROMISE_API) {
+          Promise.resolve(EXT.tabs.query({ active: true, currentWindow: true }))
+            .then((tabs) => resolve(tabs && tabs.length ? tabs[0].id : null))
+            .catch(() => resolve(null));
+          return;
+        }
+        EXT.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          if ((EXT.runtime && EXT.runtime.lastError) || !tabs || !tabs.length) return resolve(null);
+          resolve(tabs[0].id);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function refreshLiveBoard() {
     if (typeof activeTabId !== 'number') {
       renderBoardStrip();
       return;
     }
 
-    // Query content script directly for freshest counts/pulses; fall back to cached background state.
-    chrome.tabs.sendMessage(activeTabId, { type: 'SFPRIO_QUERY_STATE' }, (res) => {
-      if (!chrome.runtime.lastError && res && typeof res === 'object') {
-        liveState = {
-          counts: res.counts || {},
-          activePulses: Number(res.activePulses) || 0,
-          boardActive: Boolean(res.boardActive),
-        };
-        renderBoardStrip();
-        return;
-      }
+    const res = await sendTabMessage(activeTabId, { type: 'SFPRIO_QUERY_STATE' });
+    if (res && typeof res === 'object') {
+      liveState = {
+        counts: res.counts || {},
+        activePulses: Number(res.activePulses) || 0,
+        boardActive: Boolean(res.boardActive),
+      };
+      renderBoardStrip();
+      return;
+    }
 
-      chrome.runtime.sendMessage({ type: 'SFPRIO_GET_TAB_STATE', tabId: activeTabId }, (bgRes) => {
-        if (!chrome.runtime.lastError && bgRes && bgRes.state) {
-          liveState = {
-            counts: bgRes.state.counts || {},
-            activePulses: Number(bgRes.state.activePulses) || 0,
-            boardActive: Boolean(bgRes.state.boardActive),
-          };
-        }
-        renderBoardStrip();
-      });
-    });
+    const bgRes = await sendRuntimeMessage({ type: 'SFPRIO_GET_TAB_STATE', tabId: activeTabId });
+    if (bgRes && bgRes.state) {
+      liveState = {
+        counts: bgRes.state.counts || {},
+        activePulses: Number(bgRes.state.activePulses) || 0,
+        boardActive: Boolean(bgRes.state.boardActive),
+      };
+    }
+    renderBoardStrip();
   }
 
   // ------------------------------------------------------------------ render
@@ -349,7 +394,7 @@
   function wireEvents() {
     // Version label from manifest
     try {
-      const m = chrome.runtime.getManifest();
+      const m = EXT && EXT.runtime && EXT.runtime.getManifest ? EXT.runtime.getManifest() : null;
       if (m && m.version) $('versionLabel').textContent = `v${m.version}`;
     } catch (_) { /* noop */ }
 
@@ -381,13 +426,11 @@
       saveSettings({ ...settings, enabled: e.target.checked });
     });
 
-    $('dismissPulsesBtn').addEventListener('click', () => {
+    $('dismissPulsesBtn').addEventListener('click', async () => {
       if (typeof activeTabId !== 'number') return;
-      chrome.tabs.sendMessage(activeTabId, { type: 'SFPRIO_DISMISS_PULSES' }, () => {
-        void chrome.runtime.lastError;
-        liveState.activePulses = 0;
-        renderBoardStrip();
-      });
+      await sendTabMessage(activeTabId, { type: 'SFPRIO_DISMISS_PULSES' });
+      liveState.activePulses = 0;
+      renderBoardStrip();
     });
 
     // Appearance controls (debounced to respect chrome.storage.sync write quota)
@@ -447,7 +490,7 @@
       });
     });
 
-    $('testPulseBtn').addEventListener('click', () => {
+    $('testPulseBtn').addEventListener('click', async () => {
       if (settings.alerts.soundEnabled && AUDIO) {
         AUDIO.playAlertSound(settings.alerts.sound, settings.alerts.volume, 'P1');
       }
@@ -455,15 +498,14 @@
         showToast('Open a Salesforce Kanban tab to preview card pulse');
         return;
       }
-      chrome.tabs.sendMessage(activeTabId, { type: 'SFPRIO_TEST_PULSE' }, (res) => {
-        if (chrome.runtime.lastError || !res || !res.ok) {
-          showToast('No visible Kanban cards on this tab to pulse');
-          return;
-        }
-        liveState.activePulses = Math.max(1, liveState.activePulses);
-        renderBoardStrip();
-        showToast(`Pulsing ${res.key} card for 10s (click card to stop)`);
-      });
+      const res = await sendTabMessage(activeTabId, { type: 'SFPRIO_TEST_PULSE' });
+      if (!res || !res.ok) {
+        showToast('No visible Kanban cards on this tab to pulse');
+        return;
+      }
+      liveState.activePulses = Math.max(1, liveState.activePulses);
+      renderBoardStrip();
+      showToast(`Pulsing ${res.key} card for 10s (click card to stop)`);
     });
 
     // Keywords
@@ -566,19 +608,10 @@
   async function init() {
     wireEvents();
     activeTabId = await queryActiveTab();
-
-    if (chrome.storage && chrome.storage.sync) {
-      chrome.storage.sync.get(CFG.STORAGE_KEY, (res) => {
-        if (!chrome.runtime.lastError && res && res[CFG.STORAGE_KEY]) {
-          settings = CFG.mergeSettings(res[CFG.STORAGE_KEY]);
-        }
-        render();
-        refreshLiveBoard();
-      });
-    } else {
-      render();
-      refreshLiveBoard();
-    }
+    const saved = await CFG.storageGet(CFG.STORAGE_KEY);
+    if (saved) settings = CFG.mergeSettings(saved);
+    render();
+    refreshLiveBoard();
   }
 
   init();

@@ -25,7 +25,7 @@ jobs:
       - name: Run unit tests
         run: node --test tests/*.test.mjs
 
-      - name: Package Chrome (.zip) and Firefox (.xpi)
+      - name: Package Chrome (.zip), Firefox (.xpi), and WebExt (.zip)
         run: node scripts/package.mjs
 
       - name: Upload build artifacts

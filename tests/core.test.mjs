@@ -135,12 +135,32 @@ test('shouldAlertCard handles new arrivals, drag-and-drop, and escalations accur
   assert.equal(CFG.shouldAlertCard('sf:500000000000001', 'P2', known, alertPrios), false);
 });
 
-test('packaging script generates clean browser-specific Chrome and Firefox manifests', () => {
+test('mixColor uses native color-mix() when supported and accurate sRGB rgba() fallback otherwise', () => {
+  assert.equal(
+    CFG.mixColor('#dc2626', 22, 'rgb(255, 255, 255)', true),
+    'color-mix(in srgb, #dc2626 22%, rgb(255, 255, 255))',
+  );
+
+  // Pure-JS sRGB fallback over opaque white
+  const overWhite = CFG.mixColor('#dc2626', 22, 'rgb(255, 255, 255)', false);
+  assert.equal(overWhite, 'rgb(247, 207, 207)');
+
+  // Pure-JS sRGB fallback over transparent (used for pulse halos/borders)
+  const overTransparent = CFG.mixColor('#dc2626', 50, 'transparent', false);
+  assert.equal(overTransparent, 'rgba(220, 38, 38, 0.5)');
+
+  // Pure-JS sRGB fallback over dark card surface
+  const overDark = CFG.mixColor('#3b82f6', 30, 'rgb(15, 23, 42)', false);
+  assert.equal(overDark, 'rgb(28, 55, 103)');
+});
+
+test('packaging script generates clean browser-specific Chrome, Firefox, and W3C WebExt manifests', () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/package.mjs')], { cwd: ROOT });
 
   const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/chrome/manifest.json'), 'utf8'));
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
+  const webextManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/webext/manifest.json'), 'utf8'));
 
   // Chrome manifest assertions
   assert.equal(chromeManifest.version, base.version);
@@ -164,4 +184,13 @@ test('packaging script generates clean browser-specific Chrome and Firefox manif
   assert.ok(firefoxManifest.permissions.includes('storage'));
   assert.equal(fs.existsSync(path.join(ROOT, 'dist/firefox/offscreen.html')), false);
   assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-firefox-v${base.version}.xpi`)));
+
+  // Vendor-neutral W3C WebExt manifest assertions (Ladybird / Safari / future WECG browsers)
+  assert.equal(webextManifest.version, base.version);
+  assert.equal(webextManifest.browser_specific_settings, undefined);
+  assert.deepEqual(webextManifest.permissions, ['storage']);
+  assert.equal(webextManifest.background.service_worker, 'background.js');
+  assert.deepEqual(webextManifest.background.scripts, ['shared/audio.js', 'background.js']);
+  assert.equal(fs.existsSync(path.join(ROOT, 'dist/webext/offscreen.html')), false);
+  assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-webext-v${base.version}.zip`)));
 });

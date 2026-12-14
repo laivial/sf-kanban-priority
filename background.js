@@ -11,6 +11,7 @@
 (() => {
   'use strict';
 
+  const EXT = typeof globalThis.browser !== 'undefined' ? globalThis.browser : globalThis.chrome;
   const OFFSCREEN_PATH = 'offscreen.html';
   const TAB_STATE_PREFIX = 'sfprioTab_';
   const memoryTabState = new Map();
@@ -22,16 +23,16 @@
 
   function setTabState(tabId, payload) {
     memoryTabState.set(tabId, payload);
-    if (chrome.storage && chrome.storage.session) {
-      safeAsync(chrome.storage.session.set({ [TAB_STATE_PREFIX + tabId]: payload }));
+    if (EXT && EXT.storage && EXT.storage.session) {
+      safeAsync(EXT.storage.session.set({ [TAB_STATE_PREFIX + tabId]: payload }));
     }
   }
 
   async function getTabState(tabId) {
     if (memoryTabState.has(tabId)) return memoryTabState.get(tabId);
-    if (chrome.storage && chrome.storage.session) {
+    if (EXT && EXT.storage && EXT.storage.session) {
       try {
-        const res = await chrome.storage.session.get(TAB_STATE_PREFIX + tabId);
+        const res = await EXT.storage.session.get(TAB_STATE_PREFIX + tabId);
         return (res && res[TAB_STATE_PREFIX + tabId]) || null;
       } catch (_) {
         return null;
@@ -42,16 +43,16 @@
 
   function clearTabState(tabId) {
     memoryTabState.delete(tabId);
-    if (chrome.storage && chrome.storage.session) {
-      safeAsync(chrome.storage.session.remove(TAB_STATE_PREFIX + tabId));
+    if (EXT && EXT.storage && EXT.storage.session) {
+      safeAsync(EXT.storage.session.remove(TAB_STATE_PREFIX + tabId));
     }
   }
 
   function updateBadge(tabId, counts, enabled, activePulses) {
-    if (typeof tabId !== 'number' || !chrome.action) return;
+    if (typeof tabId !== 'number' || !EXT || !EXT.action) return;
 
     if (!enabled || !counts) {
-      safeAsync(chrome.action.setBadgeText({ tabId, text: '' }));
+      safeAsync(EXT.action.setBadgeText({ tabId, text: '' }));
       return;
     }
 
@@ -74,26 +75,25 @@
     }
 
     if (activePulses > 0 && text && !text.endsWith('+')) {
-      // Subtle visual cue on the toolbar icon when a brand-new alert is pulsing
       bgColor = p1 > 0 ? '#b91c1c' : '#ea580c';
     }
 
-    safeAsync(chrome.action.setBadgeText({ tabId, text }));
-    safeAsync(chrome.action.setBadgeBackgroundColor({ tabId, color: bgColor }));
-    if (typeof chrome.action.setBadgeTextColor === 'function') {
-      safeAsync(chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' }));
+    safeAsync(EXT.action.setBadgeText({ tabId, text }));
+    safeAsync(EXT.action.setBadgeBackgroundColor({ tabId, color: bgColor }));
+    if (typeof EXT.action.setBadgeTextColor === 'function') {
+      safeAsync(EXT.action.setBadgeTextColor({ tabId, color: '#ffffff' }));
     }
   }
 
   async function ensureOffscreenDocument() {
-    if (!chrome.offscreen || typeof chrome.offscreen.createDocument !== 'function') {
+    if (!EXT || !EXT.offscreen || typeof EXT.offscreen.createDocument !== 'function') {
       return false;
     }
 
-    if (typeof chrome.runtime.getContexts === 'function') {
-      const contexts = await chrome.runtime.getContexts({
+    if (typeof EXT.runtime.getContexts === 'function') {
+      const contexts = await EXT.runtime.getContexts({
         contextTypes: ['OFFSCREEN_DOCUMENT'],
-        documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
+        documentUrls: [EXT.runtime.getURL(OFFSCREEN_PATH)],
       });
       if (contexts.length > 0) return true;
     }
@@ -103,7 +103,7 @@
       return true;
     }
 
-    creatingOffscreen = chrome.offscreen.createDocument({
+    creatingOffscreen = EXT.offscreen.createDocument({
       url: OFFSCREEN_PATH,
       reasons: ['AUDIO_PLAYBACK'],
       justification: 'Play audio alert chime when a new P1/P2 Salesforce ticket arrives.',
@@ -113,7 +113,6 @@
       await creatingOffscreen;
       return true;
     } catch (err) {
-      // If another race already created it, treat as available.
       if (String(err && err.message).includes('single offscreen document')) {
         return true;
       }
@@ -125,11 +124,11 @@
 
   async function playSoundInBackground(sound, volume, priority) {
     // Path 1: Chrome MV3 offscreen document
-    if (chrome.offscreen) {
+    if (EXT && EXT.offscreen) {
       const ready = await ensureOffscreenDocument();
       if (ready) {
         try {
-          const res = await chrome.runtime.sendMessage({
+          const res = await EXT.runtime.sendMessage({
             target: 'offscreen',
             type: 'PLAY_SOUND',
             sound,
@@ -143,7 +142,7 @@
       }
     }
 
-    // Path 2: Firefox MV3 event page has Web Audio API directly via shared/audio.js
+    // Path 2: Event page / background script with DOM Web Audio (Firefox, W3C WebExt)
     if (globalThis.SFPRIO_AUDIO && typeof globalThis.SFPRIO_AUDIO.playAlertSound === 'function') {
       return globalThis.SFPRIO_AUDIO.playAlertSound(sound, volume, priority);
     }
@@ -151,49 +150,51 @@
     return false;
   }
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (!msg || msg.target === 'offscreen') return false;
+  if (EXT && EXT.runtime && EXT.runtime.onMessage) {
+    EXT.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!msg || msg.target === 'offscreen') return false;
 
-    if (msg.type === 'SFPRIO_COUNTS') {
-      const tabId = sender && sender.tab ? sender.tab.id : null;
-      if (typeof tabId === 'number') {
-        const snapshot = {
-          counts: msg.counts || {},
-          enabled: Boolean(msg.enabled),
-          activePulses: Number(msg.activePulses) || 0,
-          boardActive: Boolean(msg.boardActive),
-          updatedAt: Date.now(),
-        };
-        setTabState(tabId, snapshot);
-        updateBadge(tabId, snapshot.counts, snapshot.enabled, snapshot.activePulses);
-      }
-      sendResponse({ ok: true });
-      return false;
-    }
-
-    if (msg.type === 'SFPRIO_GET_TAB_STATE') {
-      const tabId = Number(msg.tabId);
-      if (!Number.isFinite(tabId)) {
-        sendResponse({ state: null });
+      if (msg.type === 'SFPRIO_COUNTS') {
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        if (typeof tabId === 'number') {
+          const snapshot = {
+            counts: msg.counts || {},
+            enabled: Boolean(msg.enabled),
+            activePulses: Number(msg.activePulses) || 0,
+            boardActive: Boolean(msg.boardActive),
+            updatedAt: Date.now(),
+          };
+          setTabState(tabId, snapshot);
+          updateBadge(tabId, snapshot.counts, snapshot.enabled, snapshot.activePulses);
+        }
+        sendResponse({ ok: true });
         return false;
       }
-      getTabState(tabId)
-        .then((state) => sendResponse({ state }))
-        .catch(() => sendResponse({ state: null }));
-      return true;
-    }
 
-    if (msg.type === 'SFPRIO_ALERT_SOUND') {
-      playSoundInBackground(msg.sound, msg.volume, msg.priority)
-        .then((played) => sendResponse({ played }))
-        .catch(() => sendResponse({ played: false }));
-      return true;
-    }
+      if (msg.type === 'SFPRIO_GET_TAB_STATE') {
+        const tabId = Number(msg.tabId);
+        if (!Number.isFinite(tabId)) {
+          sendResponse({ state: null });
+          return false;
+        }
+        getTabState(tabId)
+          .then((state) => sendResponse({ state }))
+          .catch(() => sendResponse({ state: null }));
+        return true;
+      }
 
-    return false;
-  });
+      if (msg.type === 'SFPRIO_ALERT_SOUND') {
+        playSoundInBackground(msg.sound, msg.volume, msg.priority)
+          .then((played) => sendResponse({ played }))
+          .catch(() => sendResponse({ played: false }));
+        return true;
+      }
 
-  if (chrome.tabs && chrome.tabs.onRemoved) {
-    chrome.tabs.onRemoved.addListener((tabId) => clearTabState(tabId));
+      return false;
+    });
+  }
+
+  if (EXT && EXT.tabs && EXT.tabs.onRemoved) {
+    EXT.tabs.onRemoved.addListener((tabId) => clearTabState(tabId));
   }
 })();

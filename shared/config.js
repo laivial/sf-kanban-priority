@@ -230,6 +230,114 @@
     return 0.2126 * toLinear(rgb.r) + 0.7152 * toLinear(rgb.g) + 0.0722 * toLinear(rgb.b);
   }
 
+  function parseHex(hex) {
+    if (typeof hex !== 'string') return null;
+    const m = hex.trim().match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+    if (!m) return null;
+    return {
+      r: parseInt(m[1], 16),
+      g: parseInt(m[2], 16),
+      b: parseInt(m[3], 16),
+      a: 1,
+    };
+  }
+
+  // Mixes a hex color at `percent`% over `baseCssColor` (or 'transparent').
+  // Uses native CSS color-mix() when supported; falls back to pure-JS sRGB rgba()
+  // for engines still implementing CSS Color 5 (e.g. Ladybird/LibWeb).
+  function mixColor(hexColor, percent, baseCssColor = 'transparent', useColorMix = true) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    const base = baseCssColor || 'transparent';
+    if (useColorMix) {
+      return `color-mix(in srgb, ${hexColor} ${pct}%, ${base})`;
+    }
+
+    const fg = parseHex(hexColor) || { r: 59, g: 130, b: 246, a: 1 };
+    const p = pct / 100;
+    const bg = base === 'transparent' ? null : (parseRgb(base) || parseHex(base));
+
+    if (!bg || bg.a <= 0) {
+      return `rgba(${fg.r}, ${fg.g}, ${fg.b}, ${Number(p.toFixed(3))})`;
+    }
+
+    const bgA = Math.max(0, Math.min(1, bg.a));
+    const outA = p + (1 - p) * bgA;
+    if (outA <= 0) return 'transparent';
+    const r = Math.round((fg.r * p + bg.r * (1 - p) * bgA) / outA);
+    const g = Math.round((fg.g * p + bg.g * (1 - p) * bgA) / outA);
+    const b = Math.round((fg.b * p + bg.b * (1 - p) * bgA) / outA);
+    return outA >= 0.999
+      ? `rgb(${r}, ${g}, ${b})`
+      : `rgba(${r}, ${g}, ${b}, ${Number(outA.toFixed(3))})`;
+  }
+
+  // W3C WebExtensions (`browser`) with Chromium (`chrome`) fallback.
+  function getExtApi() {
+    if (typeof globalScope.browser !== 'undefined' && globalScope.browser) return globalScope.browser;
+    if (typeof globalScope.chrome !== 'undefined' && globalScope.chrome) return globalScope.chrome;
+    return null;
+  }
+
+  // Prefers storage.sync; gracefully falls back to storage.local for browsers without cloud sync.
+  function getStorageBackend() {
+    const ext = getExtApi();
+    if (!ext || !ext.storage) return { area: null, areaName: null };
+    if (ext.storage.sync) return { area: ext.storage.sync, areaName: 'sync' };
+    if (ext.storage.local) return { area: ext.storage.local, areaName: 'local' };
+    return { area: null, areaName: null };
+  }
+
+  function storageGet(key) {
+    const { area } = getStorageBackend();
+    if (!area || typeof area.get !== 'function') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        // Promise-returning W3C browser.* or modern chrome.*
+        if (typeof globalScope.browser !== 'undefined' && area === globalScope.browser?.storage?.sync ||
+            typeof globalScope.browser !== 'undefined' && area === globalScope.browser?.storage?.local) {
+          Promise.resolve(area.get(key))
+            .then((res) => resolve(res ? res[key] : null))
+            .catch(() => resolve(null));
+          return;
+        }
+        const maybePromise = area.get(key, (res) => {
+          const ext = getExtApi();
+          if (ext?.runtime?.lastError) return resolve(null);
+          resolve(res ? res[key] : null);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then((res) => resolve(res ? res[key] : null)).catch(() => resolve(null));
+        }
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function storageSet(key, value) {
+    const { area } = getStorageBackend();
+    if (!area || typeof area.set !== 'function') return Promise.resolve(false);
+    return new Promise((resolve) => {
+      try {
+        if (typeof globalScope.browser !== 'undefined' && (area === globalScope.browser?.storage?.sync || area === globalScope.browser?.storage?.local)) {
+          Promise.resolve(area.set({ [key]: value }))
+            .then(() => resolve(true))
+            .catch(() => resolve(false));
+          return;
+        }
+        const maybePromise = area.set({ [key]: value }, () => {
+          const ext = getExtApi();
+          resolve(!ext?.runtime?.lastError);
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(() => resolve(true)).catch(() => resolve(false));
+        }
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
   // Determines whether a card transition should trigger an incoming alert.
   function shouldAlertCard(cardId, priorityKey, knownPriorities, alertPriorities) {
     if (!cardId || !priorityKey) return false;
@@ -254,8 +362,14 @@
     mergeSettings,
     applyPreset,
     parseRgb,
+    parseHex,
     relativeLuminance,
+    mixColor,
     shouldAlertCard,
+    getExtApi,
+    getStorageBackend,
+    storageGet,
+    storageSet,
   };
 
   globalScope.SFPRIO_CONFIG = api;

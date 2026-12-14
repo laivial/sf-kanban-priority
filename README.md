@@ -49,6 +49,10 @@ Each card gets a left accent bar (`inset box-shadow`) and a `color-mix()` tinted
 2. **Temporary testing**: Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → pick `dist/firefox/manifest.json`.
 3. **Permanent team install**: Submit the `.xpi` to Mozilla Add-ons (AMO) as an **Unlisted / Self-Distributed** add-on to obtain a signed `.xpi` that teammates can drag directly into Firefox.
 
+### Other W3C WebExtensions Browsers (Preliminary Ladybird / Safari / Orion)
+
+`node scripts/package.mjs` also generates a vendor-neutral package at `dist/sf-kanban-priority-webext-v*.zip` (`permissions: ["storage"]`, no Chrome `offscreen` or Firefox `gecko` keys). The extension uses the W3C `browser` namespace with `chrome` fallback, degrades cleanly from `storage.sync` to `storage.local`, and includes a pure-JS sRGB `rgba()` fallback when CSS `color-mix()` is not yet supported by an engine (such as Ladybird's `LibWeb`). Note that Ladybird does not yet ship WebExtensions support in its current alpha, so this package is ready for when it lands.
+
 ---
 
 ## The One Salesforce-Side Requirement

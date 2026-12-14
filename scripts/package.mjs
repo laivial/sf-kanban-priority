@@ -59,6 +59,17 @@ function buildFirefoxManifest(base) {
   return m;
 }
 
+// Vendor-neutral W3C WebExtensions MV3 manifest (no Chrome offscreen or Firefox gecko keys),
+// aimed at future standards-based browsers such as Ladybird, Orion, or Safari converter.
+function buildWebExtManifest(base) {
+  const m = structuredClone(base);
+  delete m.browser_specific_settings;
+  if (Array.isArray(m.permissions)) {
+    m.permissions = m.permissions.filter((p) => p !== 'offscreen');
+  }
+  return m;
+}
+
 function createZip(sourceDir, outFile) {
   if (fs.existsSync(outFile)) fs.unlinkSync(outFile);
   execFileSync('zip', ['-r', '-q', outFile, '.'], { cwd: sourceDir });
@@ -97,9 +108,23 @@ function main() {
   const firefoxXpi = path.join(DIST, `sf-kanban-priority-firefox-v${version}.xpi`);
   createZip(firefoxDir, firefoxXpi);
 
+  // Generic W3C WebExtensions build (Ladybird / Safari / standards-compliant browsers)
+  const webextDir = path.join(DIST, 'webext');
+  fs.mkdirSync(webextDir, { recursive: true });
+  for (const f of SHARED_FILES) {
+    copyRelative(f, webextDir);
+  }
+  fs.writeFileSync(
+    path.join(webextDir, 'manifest.json'),
+    `${JSON.stringify(buildWebExtManifest(baseManifest), null, 2)}\n`,
+  );
+  const webextZip = path.join(DIST, `sf-kanban-priority-webext-v${version}.zip`);
+  createZip(webextDir, webextZip);
+
   console.log(`Packaged v${version}:`);
   console.log(`  Chrome : ${path.relative(ROOT, chromeZip)}`);
   console.log(`  Firefox: ${path.relative(ROOT, firefoxXpi)}`);
+  console.log(`  WebExt : ${path.relative(ROOT, webextZip)}`);
 }
 
 main();

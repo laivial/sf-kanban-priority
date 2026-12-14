@@ -5,7 +5,10 @@
 (() => {
   'use strict';
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const EXT = typeof globalThis.browser !== 'undefined' ? globalThis.browser : globalThis.chrome;
+  if (!EXT || !EXT.runtime || !EXT.runtime.onMessage) return;
+
+  EXT.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || msg.target !== 'offscreen' || msg.type !== 'PLAY_SOUND') {
       return false;
     }

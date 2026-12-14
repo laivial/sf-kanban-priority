@@ -15,6 +15,12 @@
   const AUDIO = globalThis.SFPRIO_AUDIO;
   if (!CFG) return;
 
+  const EXT = CFG.getExtApi();
+  const SUPPORTS_COLOR_MIX =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('background-color', 'color-mix(in srgb, #dc2626 22%, white)');
+
   // ----------------------------------------------------------------- constants
   const SCAN_CONFIG = {
     primaryPathRegex: /^\/lightning\/o\//,
@@ -389,15 +395,15 @@
       const borderPct = Math.round(35 + g * 65);
       const haloPx = Math.round(4 + g * 14);
       const haloPct = Math.round(15 + g * 45);
-      shadows.push(`inset 0 0 0 ${borderWidth}px color-mix(in srgb, ${color} ${borderPct}%, transparent)`);
-      shadows.push(`0 0 ${haloPx}px color-mix(in srgb, ${color} ${haloPct}%, transparent)`);
+      shadows.push(`inset 0 0 0 ${borderWidth}px ${CFG.mixColor(color, borderPct, 'transparent', SUPPORTS_COLOR_MIX)}`);
+      shadows.push(`0 0 ${haloPx}px ${CFG.mixColor(color, haloPct, 'transparent', SUPPORTS_COLOR_MIX)}`);
     }
     if (s.origShadow && s.origShadow !== 'none') {
       shadows.push(s.origShadow);
     }
 
     return {
-      bg: `color-mix(in srgb, ${color} ${Math.round(tint)}%, ${base})`,
+      bg: CFG.mixColor(color, Math.round(tint), base, SUPPORTS_COLOR_MIX),
       shadow: shadows.length > 0 ? shadows.join(', ') : 'none',
     };
   }
@@ -466,7 +472,7 @@
 
   const stillApplied = (s) =>
     s.target.style.getPropertyPriority('background-color') === 'important' &&
-    s.target.style.getPropertyValue('background-color').includes('color-mix');
+    Boolean(s.target.style.getPropertyValue('background-color'));
 
   function unpaint(card, preservePendingPulse = false) {
     stopPulse(card, false, !preservePendingPulse);
@@ -579,19 +585,27 @@
       priority,
     };
 
+    const playFallback = () => {
+      if (AUDIO) AUDIO.playAlertSound(payload.sound, payload.volume, payload.priority);
+    };
+
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') {
+      playFallback();
+      return;
+    }
+
     try {
-      chrome.runtime.sendMessage(payload, (res) => {
-        if (chrome.runtime.lastError || !res || !res.played) {
-          // Fallback: play in-page via unlocked Web Audio context
-          if (AUDIO) {
-            AUDIO.playAlertSound(payload.sound, payload.volume, payload.priority);
-          }
-        }
-      });
-    } catch (_) {
-      if (AUDIO) {
-        AUDIO.playAlertSound(payload.sound, payload.volume, payload.priority);
+      if (typeof globalThis.browser !== 'undefined' && EXT === globalThis.browser) {
+        Promise.resolve(EXT.runtime.sendMessage(payload))
+          .then((res) => { if (!res || !res.played) playFallback(); })
+          .catch(playFallback);
+      } else {
+        EXT.runtime.sendMessage(payload, (res) => {
+          if (EXT.runtime.lastError || !res || !res.played) playFallback();
+        });
       }
+    } catch (_) {
+      playFallback();
     }
   }
 
@@ -738,14 +752,22 @@
     if (!force && sig === lastBadgeSig) return;
     lastBadgeSig = sig;
 
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return;
+
+    const msg = {
+      type: 'SFPRIO_COUNTS',
+      counts,
+      enabled: settings.enabled,
+      activePulses: activePulses.size,
+      boardActive,
+    };
+
     try {
-      chrome.runtime.sendMessage({
-        type: 'SFPRIO_COUNTS',
-        counts,
-        enabled: settings.enabled,
-        activePulses: activePulses.size,
-        boardActive,
-      }, () => { void chrome.runtime.lastError; });
+      if (typeof globalThis.browser !== 'undefined' && EXT === globalThis.browser) {
+        Promise.resolve(EXT.runtime.sendMessage(msg)).catch(() => {});
+      } else {
+        EXT.runtime.sendMessage(msg, () => { void EXT.runtime.lastError; });
+      }
     } catch (_) {
       // Extension context invalidated on reload
     }
@@ -980,26 +1002,23 @@
   }
 
   function loadSettings() {
-    if (!chrome.storage || !chrome.storage.sync) {
-      schedule(50);
-      return;
-    }
-    chrome.storage.sync.get(CFG.STORAGE_KEY, (res) => {
-      if (!chrome.runtime.lastError && res && res[CFG.STORAGE_KEY]) {
-        settings = CFG.mergeSettings(res[CFG.STORAGE_KEY]);
-      }
+    const { areaName } = CFG.getStorageBackend();
+    CFG.storageGet(CFG.STORAGE_KEY).then((saved) => {
+      if (saved) settings = CFG.mergeSettings(saved);
       schedule(50);
     });
 
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'sync' && changes[CFG.STORAGE_KEY]) {
-        applyNewSettings(changes[CFG.STORAGE_KEY].newValue);
-      }
-    });
+    if (EXT && EXT.storage && EXT.storage.onChanged) {
+      EXT.storage.onChanged.addListener((changes, area) => {
+        if ((!areaName || area === areaName) && changes[CFG.STORAGE_KEY]) {
+          applyNewSettings(changes[CFG.STORAGE_KEY].newValue);
+        }
+      });
+    }
   }
 
-  if (chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (EXT && EXT.runtime && EXT.runtime.onMessage) {
+    EXT.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!msg || !msg.type) return false;
 
       if (msg.type === 'SFPRIO_QUERY_STATE') {

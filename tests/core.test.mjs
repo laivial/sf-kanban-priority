@@ -59,6 +59,9 @@ test('mergeSettings sanitizes invalid inputs and preserves valid defaults', () =
       sound: 'nonexistent',
       volume: 42,
       pulseDurationSec: 999,
+      autoRefreshEnabled: false,
+      autoRefreshIntervalSec: 17,
+      desktopNotification: true,
     },
     keywords: [
       { word: '  VIP  ', color: '#ff00aa', enabled: true },
@@ -77,8 +80,17 @@ test('mergeSettings sanitizes invalid inputs and preserves valid defaults', () =
   assert.equal(merged.alerts.sound, 'chime');
   assert.equal(merged.alerts.volume, 1);
   assert.equal(merged.alerts.pulseDurationSec, 30);
+  assert.equal(merged.alerts.autoRefreshEnabled, false);
+  assert.equal(merged.alerts.autoRefreshIntervalSec, 90);
+  assert.equal(merged.alerts.desktopNotification, true);
   assert.equal(merged.keywords.length, 1);
   assert.deepEqual(merged.keywords[0], { word: 'VIP', color: '#ff00aa', enabled: true });
+
+  // Valid autoRefreshIntervalSec values are preserved
+  const with120 = CFG.mergeSettings({ alerts: { autoRefreshIntervalSec: 120 } });
+  assert.equal(with120.alerts.autoRefreshIntervalSec, 120);
+  assert.equal(with120.alerts.autoRefreshEnabled, true);
+  assert.equal(with120.alerts.desktopNotification, false);
 });
 
 test('applyPreset applies colorblind and subtle presets cleanly', () => {
@@ -154,6 +166,41 @@ test('mixColor uses native color-mix() when supported and accurate sRGB rgba() f
   assert.equal(overDark, 'rgb(28, 55, 103)');
 });
 
+test('computeRefreshDelayMs applies safe jitter and never drops below 60s', () => {
+  assert.equal(CFG.computeRefreshDelayMs(60, () => 0), 60000);
+  assert.equal(CFG.computeRefreshDelayMs(60, () => 1), 70000);
+  assert.equal(CFG.computeRefreshDelayMs(90, () => 0), 85000);
+  assert.equal(CFG.computeRefreshDelayMs(90, () => 1), 100000);
+  assert.equal(CFG.computeRefreshDelayMs(120, () => 0.5), 122500);
+  // Invalid interval falls back to default 90s
+  assert.equal(CFG.computeRefreshDelayMs(10, () => 0), 85000);
+});
+
+test('formatAlertNotification builds clean titles and snippets for single, escalated, and batch alerts', () => {
+  const single = CFG.formatAlertNotification([
+    { key: 'P1', escalated: false, summary: '00142891 · Production API down' },
+  ]);
+  assert.equal(single.title, 'Incoming P1 Ticket');
+  assert.equal(single.message, '00142891 · Production API down');
+  assert.equal(single.priority, 'P1');
+
+  const escalated = CFG.formatAlertNotification([
+    { key: 'P1', escalated: true, summary: '00142892 · Customer checkout error' },
+  ]);
+  assert.equal(escalated.title, 'Escalated P1 Ticket');
+
+  const batch = CFG.formatAlertNotification([
+    { key: 'P1', escalated: false, summary: '00142891 · Outage' },
+    { key: 'P2', escalated: false, summary: '00142899 · Slow login' },
+  ]);
+  assert.equal(batch.title, '2 Incoming P1/P2 Tickets');
+  assert.equal(batch.message, '00142891 · Outage (+1 more)');
+  assert.equal(batch.priority, 'P1');
+
+  const empty = CFG.formatAlertNotification([]);
+  assert.equal(empty.title, 'Incoming Salesforce Ticket');
+});
+
 test('packaging script generates clean browser-specific Chrome, Firefox, and W3C WebExt manifests', () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/package.mjs')], { cwd: ROOT });
 
@@ -169,11 +216,13 @@ test('packaging script generates clean browser-specific Chrome, Firefox, and W3C
   assert.equal(chromeManifest.browser_specific_settings, undefined);
   assert.ok(chromeManifest.permissions.includes('offscreen'));
   assert.ok(chromeManifest.permissions.includes('storage'));
+  assert.ok(chromeManifest.permissions.includes('alarms'));
+  assert.deepEqual(chromeManifest.optional_permissions, ['notifications']);
   assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-chrome-v${base.version}.zip`)));
 
   // Firefox manifest assertions
   assert.equal(firefoxManifest.version, base.version);
-  assert.deepEqual(firefoxManifest.background.scripts, ['shared/audio.js', 'background.js']);
+  assert.deepEqual(firefoxManifest.background.scripts, ['shared/config.js', 'shared/audio.js', 'background.js']);
   assert.equal(firefoxManifest.background.service_worker, undefined);
   assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
   assert.equal(firefoxManifest.browser_specific_settings?.gecko?.strict_min_version, '140.0');
@@ -182,15 +231,18 @@ test('packaging script generates clean browser-specific Chrome, Firefox, and W3C
   });
   assert.equal(firefoxManifest.permissions.includes('offscreen'), false);
   assert.ok(firefoxManifest.permissions.includes('storage'));
+  assert.ok(firefoxManifest.permissions.includes('alarms'));
+  assert.deepEqual(firefoxManifest.optional_permissions, ['notifications']);
   assert.equal(fs.existsSync(path.join(ROOT, 'dist/firefox/offscreen.html')), false);
   assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-firefox-v${base.version}.xpi`)));
 
   // Vendor-neutral W3C WebExt manifest assertions (Ladybird / Safari / future WECG browsers)
   assert.equal(webextManifest.version, base.version);
   assert.equal(webextManifest.browser_specific_settings, undefined);
-  assert.deepEqual(webextManifest.permissions, ['storage']);
+  assert.deepEqual(webextManifest.permissions, ['storage', 'alarms']);
+  assert.deepEqual(webextManifest.optional_permissions, ['notifications']);
   assert.equal(webextManifest.background.service_worker, 'background.js');
-  assert.deepEqual(webextManifest.background.scripts, ['shared/audio.js', 'background.js']);
+  assert.deepEqual(webextManifest.background.scripts, ['shared/config.js', 'shared/audio.js', 'background.js']);
   assert.equal(fs.existsSync(path.join(ROOT, 'dist/webext/offscreen.html')), false);
   assert.ok(fs.existsSync(path.join(ROOT, `dist/sf-kanban-priority-webext-v${base.version}.zip`)));
 });

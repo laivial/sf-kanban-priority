@@ -16,9 +16,11 @@ Each card gets a left accent bar (`inset box-shadow`) and a `color-mix()` tinted
 ## Features
 
 - **Toolbar Popup & Synced Settings**: Customize priority colors, tint strength, accent bar width, dark-mode adaptation, and presets (**Default**, **Colorblind / Okabe-Ito**, **Subtle**, **High Contrast**) without editing code. Changes apply live via `storage.sync`.
-- **Incoming P1/P2 Audio & Pulse Alerts**:
+- **Live Auto-Refresh & Incoming P1/P2 Alerts**:
+  - Soft-refreshes Salesforce’s native Kanban **Refresh** button in place on a configurable schedule (**60s / 90s / 2m / 3m**, with slight jitter) driven by background `alarms` so background tabs stay live without heavy full-page reloads.
+  - Automatically pauses while you’re dragging cards, typing, interacting, or viewing a modal/dropdown menu, and retries once you’re idle.
   - Monitors the active Kanban board for **newly arriving** tickets and **escalations** (e.g., `P3 -> P1` or `P2 -> P1`) without false alarms on initial page load or drag-and-drop.
-  - Plays a synthesized Web Audio chime (4 built-in tones + volume control + **Test Sound**) even when the Salesforce tab is in the background.
+  - Plays a synthesized Web Audio chime (4 built-in tones + volume control + **Test Sound**) and optional **OS Desktop Notifications** (click to jump straight to the Salesforce tab) even when the tab is in the background.
   - Smoothly **fades the alerting card's color in and out** with a soft halo glow (configurable for 15s, 30s, 60s, or until clicked). If the tab was hidden when the ticket arrived, the visual pulse timer waits until you view the tab. Click any pulsing card to acknowledge and stop it.
 - **Live Board Counts & Focus Filter**: The toolbar icon badge shows live `P1` (red) / `P2` (orange) / total card counts. Click priority chips inside the popup to focus on specific priorities and dim the rest.
 - **Keyword Right-Edge Accents**: Optionally highlight keywords such as `Escalated` or `Unassigned` with a right-edge accent bar.
@@ -63,12 +65,14 @@ Fix it in Salesforce: List view gear icon → **Select Fields to Display** → m
 
 ---
 
-## How Incoming Ticket Alerts Work
+## How Incoming Ticket Alerts & Live Auto-Refresh Work
 
 - On initial page load (or when switching list views), the extension silently records the current cards as a baseline over a 2.5-second settle window so existing tickets never trigger false alerts.
 - Moving a card between columns preserves its Salesforce record ID and does **not** re-alert.
-- When Salesforce updates the board in place (via live updates, Omni-Channel, or clicking the Kanban Refresh button) or across quick tab reloads, any **new** ticket or **escalated** ticket matching your selected alert priorities triggers the audio chime and fade-in/out pulse.
-- Use **Alerts → Preview Pulse** in the popup to test the sound and fade-in/out animation on an existing card at any time.
+- With **Alerts → Live Auto-Refresh** enabled, the background worker schedules lightweight `alarms` and clicks Salesforce’s built-in Kanban **Refresh** button in place (preserving your session, console subtabs, and baseline). It defers automatically while you are dragging, typing, or have a modal/menu open.
+- *Chrome Memory Saver tip*: Pin your Salesforce Kanban tab (or add `lightning.force.com` to **Settings → Performance → Always keep these sites active**) so Chrome won’t discard a long-running background tab.
+- When Salesforce updates the board in place (via Live Auto-Refresh, Omni-Channel, or clicking Refresh manually) or across quick tab reloads, any **new** ticket or **escalated** ticket matching your selected alert priorities triggers the audio chime, fade-in/out pulse, and optional desktop notification.
+- Use **Alerts → Refresh Now** or **Alerts → Preview Pulse** in the popup to test on demand at any time.
 
 ---
 
@@ -101,5 +105,7 @@ Turn on **More → Debug Mode** in the popup (or run `localStorage.sfprioDebug =
 ## Permissions
 
 - `storage`: Saves your color, preset, focus filter, and alert preferences in `storage.sync`.
+- `alarms`: Schedules reliable live soft-refresh ticks for active Kanban tabs even when the tab is in the background.
 - `offscreen` *(Chrome build only; stripped in Firefox `.xpi`)*: Plays synthesized Web Audio alert chimes reliably when a new P1/P2 ticket arrives in a background tab.
-- Runs only on `https://*.lightning.force.com/*` and `https://*.my.salesforce.com/*`. Makes **zero** network requests and collects no data.
+- `notifications` *(optional — only requested if you enable **Desktop Notifications**)*: Shows clickable OS alerts for incoming P1/P2 tickets.
+- Runs only on `https://*.lightning.force.com/*` and `https://*.my.salesforce.com/*`. Makes **zero** direct network requests and collects no data.

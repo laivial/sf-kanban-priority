@@ -479,6 +479,12 @@ input[type="range"] {
   font-size: 12px;
 }
 
+.select:disabled,
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .text-input.full {
   width: 100%;
 }

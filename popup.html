@@ -12,7 +12,7 @@
       <img src="icons/icon48.png" alt="" class="brand-icon" width="24" height="24" />
       <div>
         <h1 class="brand-title">SF Kanban Priority</h1>
-        <span class="brand-sub" id="versionLabel">v1.2.1</span>
+        <span class="brand-sub" id="versionLabel">v1.3.0</span>
       </div>
     </div>
     <label class="switch" title="Enable or disable card coloring">
@@ -98,6 +98,25 @@
 
         <div class="group">
           <div class="toggle-row compact">
+            <div>
+              <div class="row-title">Live Auto-Refresh</div>
+              <div class="row-desc">Soft-refreshes Kanban in place; pauses while busy</div>
+            </div>
+            <label class="switch small">
+              <input type="checkbox" id="autoRefreshEnabled" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="control-row" style="margin-top: 8px;">
+            <select id="autoRefreshIntervalSelect" class="select"></select>
+            <button type="button" class="btn secondary" id="refreshNowBtn">Refresh Now</button>
+          </div>
+          <p class="helper-note" id="autoRefreshStatus"></p>
+        </div>
+
+        <div class="group">
+          <div class="toggle-row compact">
             <span class="row-title">Play Audio Chime</span>
             <label class="switch small">
               <input type="checkbox" id="soundEnabled" />
@@ -138,6 +157,19 @@
           <p class="helper-note">
             Click any pulsing card to stop its glow. Pulse timer waits until you view the tab.
           </p>
+        </div>
+
+        <div class="group">
+          <div class="toggle-row compact">
+            <div>
+              <div class="row-title">Desktop Notifications</div>
+              <div class="row-desc">OS alert when a P1/P2 arrives in another tab</div>
+            </div>
+            <label class="switch small">
+              <input type="checkbox" id="desktopNotification" />
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
       </div>
     </section>

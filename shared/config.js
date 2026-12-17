@@ -84,6 +84,13 @@
     { id: 'radar', label: 'Soft Triple' },
   ];
 
+  const REFRESH_INTERVAL_OPTIONS = [
+    { sec: 60, label: 'Every 60 sec' },
+    { sec: 90, label: 'Every 90 sec' },
+    { sec: 120, label: 'Every 2 min' },
+    { sec: 180, label: 'Every 3 min' },
+  ];
+
   const DEFAULT_SETTINGS = {
     enabled: true,
     preset: 'default',
@@ -100,6 +107,9 @@
       volume: 0.7,
       pulseEnabled: true,
       pulseDurationSec: 30, // 15 | 30 | 60 | 0 (0 = until clicked)
+      autoRefreshEnabled: true,
+      autoRefreshIntervalSec: 90, // 60 | 90 | 120 | 180
+      desktopNotification: false,
     },
     keywords: [
       { word: 'Escalated', color: '#e11d48', enabled: false },
@@ -112,6 +122,7 @@
   const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
   const SOUND_IDS = new Set(SOUND_OPTIONS.map((s) => s.id));
   const VALID_DURATIONS = new Set([0, 15, 30, 60]);
+  const VALID_REFRESH_INTERVALS = new Set(REFRESH_INTERVAL_OPTIONS.map((o) => o.sec));
 
   function clamp(num, min, max, fallback) {
     const n = Number(num);
@@ -164,6 +175,11 @@
       ? durationRaw
       : DEFAULT_SETTINGS.alerts.pulseDurationSec;
 
+    const refreshRaw = Number(rawAlerts.autoRefreshIntervalSec);
+    const autoRefreshIntervalSec = VALID_REFRESH_INTERVALS.has(refreshRaw)
+      ? refreshRaw
+      : DEFAULT_SETTINGS.alerts.autoRefreshIntervalSec;
+
     const focusPriorities = Array.isArray(src.focusPriorities)
       ? [...new Set(src.focusPriorities.filter((p) => PRIORITY_KEYS.includes(p)))]
       : [];
@@ -188,6 +204,13 @@
         volume: Math.round(clamp(rawAlerts.volume, 0, 1, DEFAULT_SETTINGS.alerts.volume) * 100) / 100,
         pulseEnabled: typeof rawAlerts.pulseEnabled === 'boolean' ? rawAlerts.pulseEnabled : DEFAULT_SETTINGS.alerts.pulseEnabled,
         pulseDurationSec,
+        autoRefreshEnabled: typeof rawAlerts.autoRefreshEnabled === 'boolean'
+          ? rawAlerts.autoRefreshEnabled
+          : DEFAULT_SETTINGS.alerts.autoRefreshEnabled,
+        autoRefreshIntervalSec,
+        desktopNotification: typeof rawAlerts.desktopNotification === 'boolean'
+          ? rawAlerts.desktopNotification
+          : DEFAULT_SETTINGS.alerts.desktopNotification,
       },
       keywords: sanitizeKeywords(src.keywords),
       customCardSelector: typeof src.customCardSelector === 'string' ? src.customCardSelector.trim().slice(0, 200) : '',
@@ -351,12 +374,52 @@
     return newRank < prevRank;
   }
 
+  // Computes next auto-refresh delay in ms with small random jitter so teammates don't poll in lockstep.
+  // Always >= 60s so browser.alarms / chrome.alarms never clamps below minimum period.
+  function computeRefreshDelayMs(intervalSec, rand = Math.random) {
+    const raw = Number(intervalSec);
+    const baseSec = VALID_REFRESH_INTERVALS.has(raw) ? raw : DEFAULT_SETTINGS.alerts.autoRefreshIntervalSec;
+    const r = Math.max(0, Math.min(1, Number(rand()) || 0));
+    const jitterSec = baseSec <= 60 ? r * 10 : -5 + r * 15;
+    return Math.max(60000, Math.round((baseSec + jitterSec) * 1000));
+  }
+
+  // Formats title & message for an OS desktop notification given sorted alert items ({ key, summary, escalated }).
+  function formatAlertNotification(items) {
+    const list = Array.isArray(items) ? items.filter(Boolean) : [];
+    if (list.length === 0) {
+      return {
+        title: 'Incoming Salesforce Ticket',
+        message: 'A high-priority ticket appeared on your Kanban board.',
+        priority: 'P1',
+      };
+    }
+
+    const top = list[0];
+    const topPrio = top.key || 'P1';
+    const uniqPrios = [...new Set(list.map((i) => i.key).filter(Boolean))];
+    const title = list.length === 1
+      ? `${top.escalated ? 'Escalated' : 'Incoming'} ${topPrio} Ticket`
+      : `${list.length} Incoming ${uniqPrios.join('/')} Tickets`;
+
+    const primarySnippet = typeof top.summary === 'string' && top.summary.trim()
+      ? top.summary.trim().slice(0, 120)
+      : `New ${topPrio} ticket on your Salesforce Kanban board.`;
+
+    const message = list.length === 1
+      ? primarySnippet
+      : `${primarySnippet} (+${list.length - 1} more)`;
+
+    return { title, message, priority: topPrio };
+  }
+
   const api = {
     STORAGE_KEY: 'sfprioSettings',
     PRIORITY_KEYS,
     PRIORITY_RANK,
     PRESETS,
     SOUND_OPTIONS,
+    REFRESH_INTERVAL_OPTIONS,
     DEFAULT_SETTINGS,
     TOKEN_REGEX,
     mergeSettings,
@@ -366,6 +429,8 @@
     relativeLuminance,
     mixColor,
     shouldAlertCard,
+    computeRefreshDelayMs,
+    formatAlertNotification,
     getExtApi,
     getStorageBackend,
     storageGet,

@@ -11,7 +11,17 @@
 
   let settings = CFG.mergeSettings(null);
   let activeTabId = null;
-  let liveState = { counts: {}, activePulses: 0, boardActive: false };
+  let hasNotifPerm = false;
+  let liveState = {
+    counts: {},
+    activePulses: 0,
+    boardActive: false,
+    kanbanVisible: false,
+    lastRefreshAt: 0,
+    lastRefreshStatus: 'idle',
+    lastRefreshReason: '',
+    nextRefreshAt: null,
+  };
   let toastTimer = null;
   let saveTimer = null;
   let pendingPersist = false;
@@ -112,32 +122,170 @@
     });
   }
 
-  async function refreshLiveBoard() {
-    if (typeof activeTabId !== 'number') {
-      renderBoardStrip();
+  function hasNotificationPermission() {
+    if (!EXT || !EXT.permissions || typeof EXT.permissions.contains !== 'function') {
+      return Promise.resolve(Boolean(EXT && EXT.notifications));
+    }
+    return new Promise((resolve) => {
+      try {
+        if (USE_PROMISE_API) {
+          Promise.resolve(EXT.permissions.contains({ permissions: ['notifications'] }))
+            .then((ok) => resolve(Boolean(ok)))
+            .catch(() => resolve(false));
+          return;
+        }
+        const maybe = EXT.permissions.contains({ permissions: ['notifications'] }, (ok) => {
+          if (EXT.runtime && EXT.runtime.lastError) return resolve(false);
+          resolve(Boolean(ok));
+        });
+        if (maybe && typeof maybe.then === 'function') {
+          maybe.then((ok) => resolve(Boolean(ok))).catch(() => resolve(false));
+        }
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  // Must be invoked synchronously inside a user-gesture handler for Firefox compatibility.
+  function requestNotificationPermission() {
+    if (!EXT || !EXT.permissions || typeof EXT.permissions.request !== 'function') {
+      return Promise.resolve(Boolean(EXT && EXT.notifications));
+    }
+    return new Promise((resolve) => {
+      try {
+        if (USE_PROMISE_API) {
+          Promise.resolve(EXT.permissions.request({ permissions: ['notifications'] }))
+            .then((ok) => resolve(Boolean(ok)))
+            .catch(() => resolve(false));
+          return;
+        }
+        const maybe = EXT.permissions.request({ permissions: ['notifications'] }, (ok) => {
+          if (EXT.runtime && EXT.runtime.lastError) return resolve(false);
+          resolve(Boolean(ok));
+        });
+        if (maybe && typeof maybe.then === 'function') {
+          maybe.then((ok) => resolve(Boolean(ok))).catch(() => resolve(false));
+        }
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  function formatDurationCompact(sec) {
+    const s = Math.max(0, Math.round(sec));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+  }
+
+  function friendlyDeferReason(reason) {
+    switch (reason) {
+      case 'dragging': return 'dragging card';
+      case 'typing': return 'typing';
+      case 'modal-open': return 'modal/menu open';
+      case 'user-active': return 'interacting';
+      default: return 'busy';
+    }
+  }
+
+  function renderAutoRefreshStatus() {
+    const el = $('autoRefreshStatus');
+    if (!el) return;
+
+    if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.autoRefreshEnabled) {
+      el.textContent = 'Auto-refresh is off. Use Refresh Now anytime, or toggle on to poll automatically.';
       return;
     }
 
-    const res = await sendTabMessage(activeTabId, { type: 'SFPRIO_QUERY_STATE' });
+    if (!liveState.kanbanVisible && !liveState.boardActive) {
+      el.textContent = 'Open a Salesforce Kanban board to start live auto-refresh. Tip: pin the tab so Chrome keeps it active.';
+      return;
+    }
+
+    if (liveState.lastRefreshStatus === 'deferred') {
+      el.textContent = `Paused (${friendlyDeferReason(liveState.lastRefreshReason)}) · Retrying shortly`;
+      return;
+    }
+
+    if (liveState.lastRefreshStatus === 'no-button') {
+      el.textContent = 'Could not find Salesforce’s Kanban Refresh button on this view.';
+      return;
+    }
+
+    if (liveState.lastRefreshStatus === 'offline') {
+      el.textContent = 'Offline — will resume automatically when connection returns.';
+      return;
+    }
+
+    const parts = [];
+    if (liveState.lastRefreshAt > 0) {
+      const agoSec = Math.max(0, Math.round((Date.now() - liveState.lastRefreshAt) / 1000));
+      parts.push(agoSec < 5 ? 'Refreshed just now' : `Refreshed ${formatDurationCompact(agoSec)} ago`);
+    } else {
+      parts.push('Live monitoring active');
+    }
+
+    if (liveState.nextRefreshAt && liveState.nextRefreshAt > Date.now()) {
+      const inSec = Math.max(1, Math.round((liveState.nextRefreshAt - Date.now()) / 1000));
+      parts.push(`Next in ~${formatDurationCompact(inSec)}`);
+    }
+
+    el.textContent = parts.join(' · ');
+  }
+
+  async function refreshLiveBoard() {
+    if (typeof activeTabId !== 'number') {
+      renderBoardStrip();
+      renderAutoRefreshStatus();
+      return;
+    }
+
+    const [res, bgRes] = await Promise.all([
+      sendTabMessage(activeTabId, { type: 'SFPRIO_QUERY_STATE' }),
+      sendRuntimeMessage({ type: 'SFPRIO_GET_TAB_STATE', tabId: activeTabId }),
+    ]);
+
+    const nextRefreshAt = bgRes && typeof bgRes.nextRefreshAt === 'number' ? bgRes.nextRefreshAt : null;
+
     if (res && typeof res === 'object') {
       liveState = {
         counts: res.counts || {},
         activePulses: Number(res.activePulses) || 0,
         boardActive: Boolean(res.boardActive),
+        kanbanVisible: Boolean(res.kanbanVisible),
+        lastRefreshAt: Number(res.lastRefreshAt) || (bgRes && bgRes.state && Number(bgRes.state.lastRefreshAt)) || 0,
+        lastRefreshStatus: typeof res.lastRefreshStatus === 'string'
+          ? res.lastRefreshStatus
+          : ((bgRes && bgRes.state && bgRes.state.lastRefreshStatus) || 'idle'),
+        lastRefreshReason: typeof res.lastRefreshReason === 'string'
+          ? res.lastRefreshReason
+          : ((bgRes && bgRes.state && bgRes.state.lastRefreshReason) || ''),
+        nextRefreshAt,
       };
       renderBoardStrip();
+      renderAutoRefreshStatus();
       return;
     }
 
-    const bgRes = await sendRuntimeMessage({ type: 'SFPRIO_GET_TAB_STATE', tabId: activeTabId });
     if (bgRes && bgRes.state) {
       liveState = {
         counts: bgRes.state.counts || {},
         activePulses: Number(bgRes.state.activePulses) || 0,
         boardActive: Boolean(bgRes.state.boardActive),
+        kanbanVisible: Boolean(bgRes.state.kanbanVisible),
+        lastRefreshAt: Number(bgRes.state.lastRefreshAt) || 0,
+        lastRefreshStatus: bgRes.state.lastRefreshStatus || 'idle',
+        lastRefreshReason: bgRes.state.lastRefreshReason || '',
+        nextRefreshAt,
       };
+    } else {
+      liveState.nextRefreshAt = nextRefreshAt;
     }
     renderBoardStrip();
+    renderAutoRefreshStatus();
   }
 
   // ------------------------------------------------------------------ render
@@ -368,6 +516,9 @@
     $('alertsEnabled').checked = settings.alerts.enabled;
     $('alertsBody').classList.toggle('disabled', !settings.alerts.enabled);
     $('alertsTabDot').classList.toggle('off', !settings.enabled || !settings.alerts.enabled);
+    $('autoRefreshEnabled').checked = settings.alerts.autoRefreshEnabled;
+    $('autoRefreshIntervalSelect').value = String(settings.alerts.autoRefreshIntervalSec);
+    $('autoRefreshIntervalSelect').disabled = !settings.alerts.autoRefreshEnabled;
     $('soundEnabled').checked = settings.alerts.soundEnabled;
     $('soundSelect').value = settings.alerts.sound;
     const volPct = Math.round(settings.alerts.volume * 100);
@@ -375,6 +526,7 @@
     $('volumeVal').textContent = `${volPct}%`;
     $('pulseEnabled').checked = settings.alerts.pulseEnabled;
     $('pulseDurationSelect').value = String(settings.alerts.pulseDurationSec);
+    $('desktopNotification').checked = Boolean(settings.alerts.desktopNotification && hasNotifPerm);
 
     // More tab
     const selInput = $('customSelectorInput');
@@ -384,6 +536,7 @@
     $('debugToggle').checked = settings.debug;
 
     renderBoardStrip();
+    renderAutoRefreshStatus();
     renderPresets();
     renderColorPickers();
     renderAlertPriorities();
@@ -407,6 +560,15 @@
       soundSelect.appendChild(el);
     }
 
+    // Populate auto-refresh interval options
+    const refreshSelect = $('autoRefreshIntervalSelect');
+    for (const opt of CFG.REFRESH_INTERVAL_OPTIONS) {
+      const el = document.createElement('option');
+      el.value = String(opt.sec);
+      el.textContent = opt.label;
+      refreshSelect.appendChild(el);
+    }
+
     // Tab switching
     document.querySelectorAll('.tab').forEach((tabBtn) => {
       tabBtn.addEventListener('click', () => {
@@ -424,6 +586,7 @@
 
     $('masterEnabled').addEventListener('change', (e) => {
       saveSettings({ ...settings, enabled: e.target.checked });
+      setTimeout(refreshLiveBoard, 200);
     });
 
     $('dismissPulsesBtn').addEventListener('click', async () => {
@@ -455,6 +618,77 @@
     // Alert controls
     $('alertsEnabled').addEventListener('change', (e) => {
       saveSettings({ ...settings, alerts: { ...settings.alerts, enabled: e.target.checked } });
+      setTimeout(refreshLiveBoard, 200);
+    });
+
+    $('autoRefreshEnabled').addEventListener('change', (e) => {
+      saveSettings({
+        ...settings,
+        alerts: { ...settings.alerts, autoRefreshEnabled: e.target.checked },
+      });
+      setTimeout(refreshLiveBoard, 200);
+    });
+
+    $('autoRefreshIntervalSelect').addEventListener('change', (e) => {
+      saveSettings({
+        ...settings,
+        alerts: { ...settings.alerts, autoRefreshIntervalSec: Number(e.target.value) },
+      });
+      setTimeout(refreshLiveBoard, 200);
+    });
+
+    $('refreshNowBtn').addEventListener('click', async () => {
+      if (typeof activeTabId !== 'number') {
+        showToast('Open a Salesforce Kanban tab to refresh');
+        return;
+      }
+      const res = await sendTabMessage(activeTabId, { type: 'SFPRIO_REFRESH_NOW' });
+      if (res && res.ok) {
+        liveState.lastRefreshAt = res.refreshedAt || Date.now();
+        liveState.lastRefreshStatus = 'ok';
+        liveState.lastRefreshReason = '';
+        const sched = await sendRuntimeMessage({ type: 'SFPRIO_REFRESH_SCHEDULE_NOW' });
+        if (sched && typeof sched.nextRefreshAt === 'number') {
+          liveState.nextRefreshAt = sched.nextRefreshAt;
+        }
+        renderAutoRefreshStatus();
+        showToast('Refreshed Kanban board');
+        setTimeout(refreshLiveBoard, 900);
+        return;
+      }
+
+      const reason = res && res.reason;
+      if (reason === 'no-button') {
+        showToast('Kanban Refresh button not found on this view');
+      } else if (reason === 'offline') {
+        showToast('Cannot refresh while offline');
+      } else if (reason === 'disabled') {
+        showToast('Enable the extension first');
+      } else {
+        showToast('Open a Salesforce Kanban board to refresh');
+      }
+      refreshLiveBoard();
+    });
+
+    $('desktopNotification').addEventListener('change', (e) => {
+      const wantOn = e.target.checked;
+      if (!wantOn) {
+        saveSettings({ ...settings, alerts: { ...settings.alerts, desktopNotification: false } });
+        return;
+      }
+      // Call permissions.request synchronously in the gesture handler for Firefox compatibility.
+      const permPromise = requestNotificationPermission();
+      permPromise.then((granted) => {
+        hasNotifPerm = granted;
+        if (!granted) {
+          e.target.checked = false;
+          saveSettings({ ...settings, alerts: { ...settings.alerts, desktopNotification: false } });
+          showToast('Browser notification permission not granted');
+          return;
+        }
+        saveSettings({ ...settings, alerts: { ...settings.alerts, desktopNotification: true } });
+        showToast('Desktop notifications enabled');
+      });
     });
 
     $('soundEnabled').addEventListener('change', (e) => {
@@ -607,11 +841,28 @@
   // -------------------------------------------------------------------- init
   async function init() {
     wireEvents();
-    activeTabId = await queryActiveTab();
-    const saved = await CFG.storageGet(CFG.STORAGE_KEY);
+    const [tabId, saved, notifGranted] = await Promise.all([
+      queryActiveTab(),
+      CFG.storageGet(CFG.STORAGE_KEY),
+      hasNotificationPermission(),
+    ]);
+    activeTabId = tabId;
+    hasNotifPerm = notifGranted;
     if (saved) settings = CFG.mergeSettings(saved);
     render();
     refreshLiveBoard();
+    let lastAlarmPollAt = 0;
+    setInterval(() => {
+      renderAutoRefreshStatus();
+      if (
+        liveState.nextRefreshAt &&
+        Date.now() > liveState.nextRefreshAt + 1500 &&
+        Date.now() - lastAlarmPollAt > 5000
+      ) {
+        lastAlarmPollAt = Date.now();
+        refreshLiveBoard();
+      }
+    }, 1000);
   }
 
   init();

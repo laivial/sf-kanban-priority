@@ -47,6 +47,31 @@
 
     kanbanContainerSelector: '[class*="kanban" i], [class*="pipeline" i]',
 
+    // Ancestors that disqualify a button from being the Kanban list-view Refresh button.
+    refreshExcludeAncestorSelector:
+      '[role="dialog"], .slds-modal, .uiModal, ' +
+      '[class*="utilityBar" i], .oneUtilityBar, ' +
+      '[class*="relatedList" i], [class*="activity" i], [class*="feed" i], [class*="chatter" i], ' +
+      '[class*="dashboard" i], [class*="report" i], ' +
+      'header.slds-global-header, .oneGlobalHeader, nav[role="navigation"]',
+
+    // Strong Salesforce list-view / Kanban header containers for Refresh button disambiguation.
+    refreshHeaderAncestorSelector:
+      'force-list-view-manager-header, force-list-view-manager-button-bar, ' +
+      'lst-list-view-manager-header, lst-list-view-manager-button-bar, ' +
+      'force-list-view-manager, lst-list-view-manager, ' +
+      '[class*="listViewManager" i], [class*="forceListView" i], ' +
+      '[class*="listViewHeader" i], [class*="kanban" i], [class*="pipeline" i]',
+
+    // Visible overlays/menus that should defer automatic refresh so we never interrupt user flow.
+    blockingOverlaySelector:
+      '.slds-modal.slds-fade-in-open, ' +
+      '[role="dialog"][aria-modal="true"], ' +
+      '[role="alertdialog"], ' +
+      '.uiModal.open, ' +
+      '.slds-dropdown-trigger.slds-is-open, ' +
+      '[role="menu"]',
+
     maxCardHeightPx: 450,
     minFill: 0.5,
     maxClimb: 15,
@@ -59,6 +84,11 @@
     sessionTtlMs: 10 * 60 * 1000,
     sessionRefreshMs: 3 * 60 * 1000,
     soundCooldownMs: 2500,
+    refreshIdleGuardMs: 8000,
+    refreshMinGapMs: 12000,
+    refreshGraceMs: 8000,
+    refreshRetryDelayMs: 12000,
+    refreshMaxRetries: 3,
     pulsePeriodMs: 1500,
     pulseFrameIntervalMs: 42, // ~24fps breathing animation cap (saves GPU on 60–120Hz displays)
   };
@@ -122,6 +152,20 @@
   let lastBadgeSig = '';
   let lastKnownCounts = {};
   let lastBoardActive = false;
+  let lastKanbanVisible = false;
+
+  // Live soft auto-refresh & user-interaction guard state
+  let lastUserInteractionAt = 0;
+  let pointerDownCount = 0;
+  let isDraggingCard = false;
+  let dragResetTimer = null;
+  let lastRefreshClickAt = 0;
+  let lastRefreshStatus = 'idle';
+  let lastRefreshReason = '';
+  let refreshGraceUntil = 0;
+  let deferredRefreshTimer = null;
+  let deferredRetryCount = 0;
+  let postRefreshScanTimers = [];
 
   // ------------------------------------------------------------------ helpers
   const hasBox = (r) => r.width > 0 && r.height > 0;
@@ -611,6 +655,11 @@
     currentBoardKey = boardKey;
     baselineDirty = false;
     lastSessionSaveAt = 0;
+    deferredRetryCount = 0;
+    lastRefreshStatus = 'idle';
+    lastRefreshReason = '';
+    clearDeferredRefreshTimer();
+    clearPostRefreshScanTimers();
     if (baselineTimer) {
       clearTimeout(baselineTimer);
       baselineTimer = null;
@@ -907,11 +956,351 @@
     }
   }
 
+  // ------------------------------------------------ live soft auto-refresh
+  const REFRESH_LABEL_RE = /^refresh(?:\s+(?:list|view|board|kanban|records|items))?$/i;
+
+  function forEachDomRoot(visitor, startRoot = document.body || document.documentElement) {
+    if (!startRoot) return;
+    const queue = [startRoot];
+    for (let i = 0; i < queue.length; i++) {
+      const curr = queue[i];
+      if (visitor(curr) === false) return;
+      const walker = document.createTreeWalker(curr, NodeFilter.SHOW_ELEMENT, acceptWalkNode);
+      for (let n = walker.currentNode; n; n = walker.nextNode()) {
+        if (n.shadowRoot) queue.push(n.shadowRoot);
+      }
+    }
+  }
+
+  function getDeepActiveElement(root = document) {
+    let el = root && root.activeElement;
+    let depth = 0;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement && depth < 12) {
+      el = el.shadowRoot.activeElement;
+      depth++;
+    }
+    return el || null;
+  }
+
+  function isTypingInField() {
+    const el = getDeepActiveElement();
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (el.isContentEditable) return true;
+    const role = el.getAttribute && el.getAttribute('role');
+    return role === 'textbox' || role === 'searchbox' || role === 'combobox';
+  }
+
+  function hasVisibleBlockingOverlay() {
+    let blocked = false;
+    forEachDomRoot((root) => {
+      if (!root.querySelectorAll) return;
+      const nodes = root.querySelectorAll(SCAN_CONFIG.blockingOverlaySelector);
+      for (const el of nodes) {
+        if (
+          el.getAttribute &&
+          el.getAttribute('role') === 'menu' &&
+          closestAcrossShadow(el, 'header.slds-global-header, .oneGlobalHeader, nav[role="navigation"]', 10)
+        ) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (hasBox(r) && getComputedStyle(el).visibility !== 'hidden') {
+          blocked = true;
+          return false;
+        }
+      }
+    });
+    return blocked;
+  }
+
+  function findVisibleKanbanContainer(knownRoots = null) {
+    const selector =
+      `${SCAN_CONFIG.kanbanContainerSelector}, force-kanban, force-list-view-manager-kanban, lst-kanban, [data-component-id*="kanban" i]`;
+    let found = null;
+    const inspectRoot = (root) => {
+      if (!root || !root.querySelectorAll) return;
+      const nodes = root.querySelectorAll(selector);
+      for (const el of nodes) {
+        if (closestAcrossShadow(el, 'button, [role="button"], [role="menu"], [role="listbox"]', 6)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width >= 240 && r.height >= 120 && getComputedStyle(el).visibility !== 'hidden') {
+          found = el;
+          return false;
+        }
+      }
+    };
+
+    if (Array.isArray(knownRoots)) {
+      for (const root of knownRoots) {
+        if (inspectRoot(root) === false) break;
+      }
+      return found;
+    }
+
+    forEachDomRoot(inspectRoot);
+    return found;
+  }
+
+  function getKanbanBounds() {
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    let any = false;
+
+    for (const card of painted) {
+      if (!card.isConnected) continue;
+      const r = card.getBoundingClientRect();
+      if (!hasBox(r)) continue;
+      if (r.left < left) left = r.left;
+      if (r.top < top) top = r.top;
+      if (r.right > right) right = r.right;
+      if (r.bottom > bottom) bottom = r.bottom;
+      any = true;
+    }
+    if (any) return { left, top, right, bottom };
+
+    const container = findVisibleKanbanContainer();
+    if (!container) return null;
+    const r = container.getBoundingClientRect();
+    return hasBox(r) ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
+  }
+
+  function findKanbanRefreshButton(pageMode) {
+    const boardBounds = getKanbanBounds();
+    let bestBtn = null;
+    let bestScore = -1;
+
+    forEachDomRoot((root) => {
+      if (!root.querySelectorAll) return;
+      const buttons = root.querySelectorAll('button, [role="button"]');
+      for (const el of buttons) {
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const r = el.getBoundingClientRect();
+        if (!hasBox(r) || getComputedStyle(el).visibility === 'hidden') continue;
+        if (closestAcrossShadow(el, SCAN_CONFIG.refreshExcludeAncestorSelector, 25)) continue;
+
+        const host = el.getRootNode && el.getRootNode().host ? el.getRootNode().host : null;
+        const name = (el.getAttribute('name') || '').trim();
+        const title = (el.getAttribute('title') || '').trim();
+        const aria = (el.getAttribute('aria-label') || '').trim();
+        const hostName = host && host.getAttribute ? (host.getAttribute('name') || '').trim() : '';
+        const hostTitle = host && host.getAttribute ? (host.getAttribute('title') || '').trim() : '';
+        const hostAria = host && host.getAttribute
+          ? (host.getAttribute('alternative-text') || host.getAttribute('aria-label') || '').trim()
+          : '';
+        const hostIcon = host && host.getAttribute ? (host.getAttribute('icon-name') || '').trim() : '';
+
+        const isNameMatch = name === 'refreshButton' || hostName === 'refreshButton';
+        const isIconMatch = /(?:^|:)refresh$/i.test(hostIcon);
+        let isLabelMatch =
+          REFRESH_LABEL_RE.test(title) ||
+          REFRESH_LABEL_RE.test(aria) ||
+          REFRESH_LABEL_RE.test(hostTitle) ||
+          REFRESH_LABEL_RE.test(hostAria);
+
+        if (!isNameMatch && !isLabelMatch && !isIconMatch) {
+          const text = (el.textContent || '').trim();
+          if (text.length > 0 && text.length < 40 && REFRESH_LABEL_RE.test(text)) {
+            isLabelMatch = true;
+          } else {
+            continue;
+          }
+        }
+
+        const inListHeader = Boolean(closestAcrossShadow(el, SCAN_CONFIG.refreshHeaderAncestorSelector, 25));
+
+        // On secondary pages (e.g. Split View), require a strong list-view/kanban header signal
+        // so we never accidentally click a related-list or record refresh button.
+        if (pageMode === 'secondary' && !isNameMatch && !inListHeader) continue;
+
+        let score = 0;
+        if (isNameMatch) score += 100;
+        if (inListHeader) score += 60;
+        if (isIconMatch) score += 25;
+        if (isLabelMatch) score += 20;
+
+        if (
+          boardBounds &&
+          r.top >= 0 &&
+          r.bottom <= boardBounds.top + 120 &&
+          r.right >= boardBounds.left - 60 &&
+          r.left <= boardBounds.right + 60
+        ) {
+          score += 35;
+        }
+
+        if (score >= 60 && score > bestScore) {
+          bestScore = score;
+          bestBtn = el;
+        }
+      }
+    });
+
+    return bestBtn;
+  }
+
+  function clearDeferredRefreshTimer() {
+    if (deferredRefreshTimer !== null) {
+      clearTimeout(deferredRefreshTimer);
+      deferredRefreshTimer = null;
+    }
+  }
+
+  function clearPostRefreshScanTimers() {
+    for (const id of postRefreshScanTimers) clearTimeout(id);
+    postRefreshScanTimers = [];
+  }
+
+  function schedulePostRefreshScans() {
+    clearPostRefreshScanTimers();
+    for (const delay of [1500, 3800]) {
+      const id = setTimeout(() => {
+        postRefreshScanTimers = postRefreshScanTimers.filter((t) => t !== id);
+        if (!settings.enabled) return;
+        dirty = true;
+        scan();
+      }, delay);
+      postRefreshScanTimers.push(id);
+    }
+  }
+
+  function triggerSoftRefresh({ manual = false } = {}) {
+    if (!settings.enabled) {
+      return { ok: false, reason: 'disabled' };
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      lastRefreshStatus = 'offline';
+      lastRefreshReason = 'offline';
+      return { ok: false, reason: 'offline' };
+    }
+
+    const pageMode = getPageMode();
+    if (pageMode === 'none') {
+      return { ok: false, reason: 'not-kanban' };
+    }
+
+    const kanbanVisible = painted.size > 0 || Boolean(findVisibleKanbanContainer());
+    lastKanbanVisible = kanbanVisible;
+    if (!kanbanVisible) {
+      lastRefreshStatus = 'not-kanban';
+      lastRefreshReason = 'not-kanban';
+      return { ok: false, reason: 'not-kanban' };
+    }
+
+    if (!manual) {
+      if (Date.now() - lastRefreshClickAt < SCAN_CONFIG.refreshMinGapMs) {
+        return { ok: false, reason: 'too-soon' };
+      }
+
+      let deferReason = '';
+      if (isDraggingCard || pointerDownCount > 0) {
+        deferReason = 'dragging';
+      } else if (isTypingInField()) {
+        deferReason = 'typing';
+      } else if (hasVisibleBlockingOverlay()) {
+        deferReason = 'modal-open';
+      } else if (!document.hidden && lastUserInteractionAt > 0 && (Date.now() - lastUserInteractionAt) < SCAN_CONFIG.refreshIdleGuardMs) {
+        deferReason = 'user-active';
+      }
+
+      if (deferReason) {
+        lastRefreshStatus = 'deferred';
+        lastRefreshReason = deferReason;
+        log('auto-refresh deferred:', deferReason);
+
+        if (!document.hidden && deferredRetryCount < SCAN_CONFIG.refreshMaxRetries && !deferredRefreshTimer) {
+          deferredRetryCount++;
+          deferredRefreshTimer = setTimeout(() => {
+            deferredRefreshTimer = null;
+            if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.autoRefreshEnabled) return;
+            triggerSoftRefresh({ manual: false });
+          }, SCAN_CONFIG.refreshRetryDelayMs);
+        }
+        reportCounts(lastKnownCounts, lastBoardActive, true);
+        return { ok: false, deferred: true, reason: deferReason };
+      }
+    }
+
+    const btn = findKanbanRefreshButton(pageMode);
+    if (!btn) {
+      lastRefreshStatus = 'no-button';
+      lastRefreshReason = 'no-button';
+      log('auto-refresh: Kanban Refresh button not found');
+      reportCounts(lastKnownCounts, lastBoardActive, true);
+      return { ok: false, reason: 'no-button' };
+    }
+
+    const prevActive = document.activeElement;
+    btn.click();
+    if (!manual && prevActive === document.body && document.activeElement === btn && typeof btn.blur === 'function') {
+      try { btn.blur(); } catch (_) { /* ignore */ }
+    }
+
+    deferredRetryCount = 0;
+    clearDeferredRefreshTimer();
+    lastRefreshClickAt = Date.now();
+    lastRefreshStatus = 'ok';
+    lastRefreshReason = '';
+    refreshGraceUntil = performance.now() + SCAN_CONFIG.refreshGraceMs;
+    lastHiddenScan = 0; // Lift background scan throttle briefly so newly arrived cards alert immediately
+    schedulePostRefreshScans();
+    reportCounts(lastKnownCounts, lastBoardActive, true);
+    log(manual ? 'manual soft-refresh clicked' : 'auto-refresh clicked', btn);
+    return { ok: true, refreshedAt: lastRefreshClickAt };
+  }
+
+  function extractCardSummary(card) {
+    const parts = collectText(card)
+      .filter((t) => !CFG.TOKEN_REGEX.test(t))
+      .map((t) => t.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const unique = [];
+    const seenText = new Set();
+    for (const p of parts) {
+      const k = p.toLowerCase();
+      if (seenText.has(k)) continue;
+      seenText.add(k);
+      unique.push(p);
+      if (unique.length >= 3) break;
+    }
+    return unique.join(' · ').slice(0, 120);
+  }
+
+  function sendDesktopNotification(alertItems) {
+    if (!settings.alerts.desktopNotification) return;
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return;
+
+    const payload = {
+      type: 'SFPRIO_DESKTOP_NOTIFY',
+      items: alertItems.map((a) => ({
+        key: a.key,
+        escalated: Boolean(a.escalated),
+        summary: extractCardSummary(a.card),
+      })),
+    };
+
+    try {
+      if (typeof globalThis.browser !== 'undefined' && EXT === globalThis.browser) {
+        Promise.resolve(EXT.runtime.sendMessage(payload)).catch(() => {});
+      } else {
+        EXT.runtime.sendMessage(payload, () => { void EXT.runtime.lastError; });
+      }
+    } catch (_) {
+      // Extension context invalidated on reload
+    }
+  }
+
   // ------------------------------------------------------- badge / state sync
   function reportCounts(counts, boardActive, force = false) {
     lastKnownCounts = counts;
     lastBoardActive = boardActive;
-    const sig = `${settings.enabled ? 1 : 0}|${boardActive ? 1 : 0}|${activePulses.size}|${JSON.stringify(counts)}`;
+    const pageMode = getPageMode();
+    const sig =
+      `${settings.enabled ? 1 : 0}|${boardActive ? 1 : 0}|${lastKanbanVisible ? 1 : 0}|` +
+      `${pageMode}|${activePulses.size}|${lastRefreshClickAt}|${lastRefreshStatus}|${JSON.stringify(counts)}`;
     if (!force && sig === lastBadgeSig) return;
     lastBadgeSig = sig;
 
@@ -923,6 +1312,11 @@
       enabled: settings.enabled,
       activePulses: activePulses.size,
       boardActive,
+      kanbanVisible: lastKanbanVisible,
+      pageMode,
+      lastRefreshAt: lastRefreshClickAt,
+      lastRefreshStatus,
+      lastRefreshReason,
     };
 
     try {
@@ -952,7 +1346,8 @@
       // Skip hidden-tab scans completely unless incoming alerts are actively monitoring.
       if (!settings.enabled || !settings.alerts.enabled) return;
       const now = performance.now();
-      if (now - lastHiddenScan < SCAN_CONFIG.hiddenRescanMs) return;
+      const hiddenGap = now < refreshGraceUntil ? SCAN_CONFIG.minScanGapMs : SCAN_CONFIG.hiddenRescanMs;
+      if (now - lastHiddenScan < hiddenGap) return;
       lastHiddenScan = now;
     }
 
@@ -962,6 +1357,7 @@
     dirty = false;
 
     if (!settings.enabled) {
+      lastKanbanVisible = false;
       unpaintAll();
       reportCounts({}, false);
       return;
@@ -972,6 +1368,7 @@
     lastScannedUrl = boardKey;
 
     if (pageMode === 'none') {
+      lastKanbanVisible = false;
       unpaintAll();
       reportCounts({}, false);
       return;
@@ -1094,7 +1491,10 @@
             settings.alerts.enabled &&
             CFG.shouldAlertCard(item.cardId, item.key, knownCardPriorities, settings.alerts.priorities)
           ) {
-            newlyAlerted.push(item);
+            newlyAlerted.push({
+              ...item,
+              escalated: knownCardPriorities.has(item.cardId),
+            });
           }
           if (knownCardPriorities.get(item.cardId) !== item.key) {
             knownCardPriorities.set(item.cardId, item.key);
@@ -1110,6 +1510,7 @@
           log('incoming/escalated alert cards:', newlyAlerted.map((a) => `${a.key}(${a.cardId})`));
           newlyAlerted.sort((a, b) => (CFG.PRIORITY_RANK[a.key] || 99) - (CFG.PRIORITY_RANK[b.key] || 99));
           playAlertSound(newlyAlerted[0].key);
+          sendDesktopNotification(newlyAlerted);
 
           if (settings.alerts.pulseEnabled) {
             for (const item of newlyAlerted) {
@@ -1120,7 +1521,9 @@
       }
     }
 
-    reportCounts(priorityCounts, seen.size > 0 || pageMode === 'primary');
+    const rootNode = document.body || document.documentElement;
+    lastKanbanVisible = seen.size > 0 || Boolean(findVisibleKanbanContainer([rootNode, ...shadowRoots]));
+    reportCounts(priorityCounts, lastKanbanVisible || pageMode === 'primary');
 
     if (isDebug()) {
       const sig = `${tokens.length}/${seen.size}/${rejects.length}/${activePulses.size}`;
@@ -1227,6 +1630,9 @@
     if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.pulseEnabled) {
       dismissAllPulses();
     }
+    if (!settings.enabled || !settings.alerts.enabled || !settings.alerts.autoRefreshEnabled) {
+      clearDeferredRefreshTimer();
+    }
     dirty = true;
     schedule(50);
   }
@@ -1258,9 +1664,24 @@
           counts: lastKnownCounts,
           activePulses: activePulses.size,
           boardActive: lastBoardActive,
+          kanbanVisible: lastKanbanVisible,
+          pageMode: getPageMode(),
           enabled: settings.enabled,
           baselineReady,
+          lastRefreshAt: lastRefreshClickAt,
+          lastRefreshStatus,
+          lastRefreshReason,
         });
+        return false;
+      }
+
+      if (msg.type === 'SFPRIO_AUTO_REFRESH') {
+        sendResponse(triggerSoftRefresh({ manual: false }));
+        return false;
+      }
+
+      if (msg.type === 'SFPRIO_REFRESH_NOW') {
+        sendResponse(triggerSoftRefresh({ manual: true }));
         return false;
       }
 
@@ -1304,6 +1725,49 @@
   };
   window.addEventListener('pointerdown', unlockOnce, { capture: true, passive: true, once: true });
   window.addEventListener('keydown', unlockOnce, { capture: true, passive: true, once: true });
+
+  // Lightweight user-activity tracking so auto-refresh never interrupts typing, dragging, or clicks.
+  const markInteraction = () => {
+    lastUserInteractionAt = Date.now();
+  };
+  window.addEventListener('pointerdown', () => {
+    pointerDownCount++;
+    lastUserInteractionAt = Date.now();
+  }, { capture: true, passive: true });
+  window.addEventListener('pointerup', () => {
+    pointerDownCount = 0;
+    lastUserInteractionAt = Date.now();
+  }, { capture: true, passive: true });
+  window.addEventListener('pointercancel', () => {
+    pointerDownCount = 0;
+  }, { capture: true, passive: true });
+  window.addEventListener('keydown', markInteraction, { capture: true, passive: true });
+  window.addEventListener('input', markInteraction, { capture: true, passive: true });
+  window.addEventListener('wheel', markInteraction, { capture: true, passive: true });
+  window.addEventListener('dragstart', () => {
+    isDraggingCard = true;
+    lastUserInteractionAt = Date.now();
+    if (dragResetTimer) clearTimeout(dragResetTimer);
+    dragResetTimer = setTimeout(() => {
+      dragResetTimer = null;
+      isDraggingCard = false;
+    }, 15000);
+  }, { capture: true, passive: true });
+  const endDrag = () => {
+    isDraggingCard = false;
+    pointerDownCount = 0;
+    if (dragResetTimer) {
+      clearTimeout(dragResetTimer);
+      dragResetTimer = null;
+    }
+    lastUserInteractionAt = Date.now();
+  };
+  window.addEventListener('dragend', endDrag, { capture: true, passive: true });
+  window.addEventListener('drop', endDrag, { capture: true, passive: true });
+  window.addEventListener('blur', () => {
+    pointerDownCount = 0;
+    isDraggingCard = false;
+  }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
